@@ -4,13 +4,10 @@
 use super::routing::route_name;
 use super::sends::{Readout, editable_readout, parse_db, parse_pan};
 use super::{
-    SoundApp, Tokens, TrackId, TrackKind, db_text, fader, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
+    SoundApp, Tokens, TrackKind, db_text, fader, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
 };
-
-/// Open the Output window on `track`, or close it when it already shows that track.
-pub(crate) fn toggle_output_window(app: &mut SoundApp, track: TrackId) {
-    app.ui.output_window = (app.ui.output_window != Some(track)).then_some(track);
-}
+#[cfg(test)]
+use soundcraft_model::TrackId;
 
 /// Draw the Output window; Escape closes it, unless a menu, a text field or a dialog takes it.
 pub(crate) fn output_window(app: &mut SoundApp, ctx: &egui::Context) {
@@ -105,9 +102,9 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                 }
                 let (fr, _) = ui.allocate_exact_size(vec2(56.0, 220.0), egui::Sense::hover());
-                let display_db = mixer_display_volume_db(app, &track, id);
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
+                let display_db = mixer_display_volume_db(app, &track, id);
                 if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level")) {
                     app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
                     if !app.is_playing() {
