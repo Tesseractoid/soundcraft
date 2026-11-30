@@ -384,9 +384,22 @@ pub fn fader_slot(r: Rect) -> Rect {
 /// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
+    fader_inner(ui, r, db, Some((id, name)))
+}
+
+/// Paint a fader without accepting pointer input. Used for the temporary I/O dragger, whose
+/// originating readout owns the drag for its whole lifetime.
+pub fn fader_display(ui: &mut Ui, r: Rect, db: f32) {
+    let _ = fader_inner(ui, r, db, None);
+}
+
+fn fader_inner(ui: &mut Ui, r: Rect, db: f32, interaction: Option<(egui::Id, &str)>) -> Option<f32> {
     let t = Tokens::current();
-    let resp = ui.interact(r, id, Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
+    let resp = interaction.map(|(id, name)| {
+        let resp = ui.interact(r, id, Sense::click_and_drag());
+        resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
+        resp
+    });
     let p = ui.painter();
     let slot = fader_slot(r);
     let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
@@ -417,6 +430,10 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
         p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(34), Stroke::NONE));
     }
+    resp.and_then(|resp| fader_drag_value(ui, slot, db, &resp))
+}
+
+fn fader_drag_value(ui: &Ui, slot: Rect, db: f32, resp: &Response) -> Option<f32> {
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
         return Some(0.0);
     }
@@ -426,7 +443,7 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
         // keeps reapplying the old movement and fights Touch/Latch automation.
         let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.command || i.modifiers.ctrl));
         let dy = dy / slot.height() * if fine { 0.1 } else { 1.0 };
-        let np = (pos - dy).clamp(0.0, 1.0);
+        let np = (soundcraft_model::fader_db_to_pos(db) - dy).clamp(0.0, 1.0);
         return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
     }
     None

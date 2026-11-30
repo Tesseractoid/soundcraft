@@ -1,8 +1,8 @@
 use super::layout::STRIP_W;
 use super::tracks::{click_track, folder_depth, height_targets, in_edit_window, track_context_menu, view_label, view_menu};
 use super::{
-    Align2, AutoParam, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui,
-    bold, groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
+    Align2, AutoParam, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold,
+    groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
 
 /// Draw one track header: resize edge, selection and context menu, folder/options control, automation-lane toggle,
@@ -603,9 +603,9 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             info
         });
         let fresp = ui.interact(fader, ui.scope_id().with(("out_fader", id.0)), Sense::click());
-        let shown = app.ui.output_window == Some(id);
+        let shown = app.ui.edit_fader_track == Some(id);
         fresp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::accesskit::Role::Button, ui.is_enabled(), shown, format!("Output window for {}", track.name))
+            egui::WidgetInfo::selected(egui::accesskit::Role::Button, ui.is_enabled(), shown, format!("Console fader for {}", track.name))
         });
         raised_key(ui.painter(), out, t.slot_face, resp.hovered() || fresp.hovered());
         groove(ui.painter(), fader.min.x - 0.5, out.min.y + 1.0..=out.max.y - 1.0, t.slot_face[0]);
@@ -617,9 +617,11 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.painter().rect_stroke(fader.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
         }
         crate::mix_window::route_popup(app, &resp.on_hover_text(crate::localization::text("Output")), id, false);
-        // As in Pro Tools, the fader button opens the track's Output window, not the Mix window (#1392).
-        if fresp.on_hover_text(crate::localization::text("Output window")).clicked() {
-            crate::mix_window::toggle_output_window(app, id);
+        if fresp.on_hover_text("Show this track's console fader").clicked() {
+            app.ui.edit_fader_track = (app.ui.edit_fader_track != Some(id)).then_some(id);
+            if app.ui.edit_fader_track.is_some() {
+                let _ = app.run("edit.select", json!({"tracks": [id.0]}));
+            }
         }
     }
     if let Some(vr) = row(45.0, 30.0).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
@@ -671,7 +673,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, value, bold(10.0), ink);
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, Color32::from_gray(35)));
-        readout_popup(&vol, !alt).show(|ui| volume_fader(app, ui, track));
+        temporary_volume_drag(app, &vol, track, !alt);
         if let Some(resp) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
         }
@@ -681,7 +683,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
 /// A readout row of the I/O column as a button, named `name` (the track's, so two tracks showing the same value differ) and its value. It lights up under the pointer, with the keyboard focus or while its popup is open,
 /// and paints nothing otherwise, so an untouched column looks the same as before.
 fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: &str) -> egui::Response {
-    let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = ui.interact(r, id, Sense::click_and_drag()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} {value}")));
     if resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
         ui.painter().rect_filled(r, 1.5, Color32::from_gray(38));
@@ -716,44 +718,46 @@ fn reset_pan(app: &mut SoundApp, track: &Track) {
     }
 }
 
-/// The volume popup: a fader like the Mix window's, over a readout that takes a typed value.
-/// A drag is one undo step and goes through [`Gesture::Fader`], so Touch and Latch automation write it.
-fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
-    let t = Tokens::current();
+#[derive(Clone, Copy)]
+struct TemporaryFaderDrag {
+    start_db: f32,
+    db: f32,
+    pointer: egui::Pos2,
+}
+
+/// A press-and-hold fader: it catches the value now shown by automation, so a user can take over
+/// a ride without the cap jumping to a stale manual level. The solid overlay vanishes on release.
+fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &Track, enabled: bool) {
+    let state_id = response.id.with("temporary_io_fader_drag");
+    if !enabled {
+        response.ctx.data_mut(|d| d.remove::<TemporaryFaderDrag>(state_id));
+        return;
+    }
     let id = track.id;
-    let db = crate::mix_window::mixer_display_volume_db(app, track, id);
-    let key = format!("fader:{}", id.0);
-    let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
-    crate::widgets::inset(ui.painter(), well, t.counter_bg);
-    let readout_id = ui.scope_id().with(("io-vol", id.0));
-    let (_, typed) = crate::mix_window::editable_readout(
-        ui,
-        well,
-        readout_id,
-        crate::mix_window::Readout {
-            name: &format!("{} volume", track.name),
-            display: &crate::widgets::db_text(db),
-            edit_initial: &format!("{db:.1}"),
-            parse: crate::mix_window::parse_db,
-            reset: 0.0,
+    if response.is_pointer_button_down_on() && response.ctx.data(|d| d.get_temp::<TemporaryFaderDrag>(state_id)).is_none() {
+        let start_db = crate::mix_window::mixer_display_volume_db(app, track, id);
+        let pointer = response.interact_pointer_pos().unwrap_or(response.rect.center());
+        response.ctx.data_mut(|d| d.insert_temp(state_id, TemporaryFaderDrag { start_db, db: start_db, pointer }));
+    }
+    if !response.ctx.input(|i| i.pointer.any_down()) {
+        response.ctx.data_mut(|d| d.remove::<TemporaryFaderDrag>(state_id));
+        return;
+    }
+    let Some(drag) = response.ctx.data(|d| d.get_temp::<TemporaryFaderDrag>(state_id)) else { return };
+    let start_db = drag.start_db;
+    let dy = response.ctx.input(|i| i.pointer.delta().y);
+    let db = soundcraft_model::fader_pos_to_db((soundcraft_model::fader_db_to_pos(drag.db) - dy / 130.0).clamp(0.0, 1.0)).clamp(-144.0, 12.0);
+    response.ctx.data_mut(|d| d.insert_temp(state_id, TemporaryFaderDrag { db, ..drag }));
+    crate::mix_window::move_track_fader(app, id, start_db, db);
+    let y = drag.pointer.y - 20.0 - 130.0 * (1.0 - soundcraft_model::fader_db_to_pos(start_db));
+    egui::Area::new(response.id.with("temporary_io_fader")).order(egui::Order::Foreground).fixed_pos(pos2(drag.pointer.x - 28.0, y)).show(
+        &response.ctx,
+        |ui| {
+            let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
+            ui.painter().rect_filled(slot, 2.0, Color32::from_gray(22));
+            crate::widgets::fader_display(ui, slot, db);
         },
     );
-    if let Some(db) = typed {
-        if !app.is_playing() {
-            app.stopped_volume_overrides.insert(id);
-        }
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &key);
-    }
-    ui.add_space(4.0);
-    // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
-    let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
-    if let Some(moved) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name)) {
-        app.gesture = Some(Gesture::Fader { track: id, start_db: db });
-        if !app.is_playing() {
-            app.stopped_volume_overrides.insert(id);
-        }
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": moved}), &key);
-    }
 }
 
 /// The pan popup: one slider, or L and R on a stereo track. A drag is one undo step per panner.

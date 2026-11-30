@@ -71,6 +71,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         egui::Panel::top("universe").exact_size(64.0).frame(egui::Frame::NONE.fill(Tokens::current().universe_bg)).show(ui, |ui| universe(app, ui));
     }
     crate::docking::show(app, ui, crate::MainWindow::Edit);
+    crate::mix_window::edit_fader_window(app, ui.ctx());
 }
 
 /// Three dock toggle tabs for MIDI Editor, Memory Locations and Undo History.

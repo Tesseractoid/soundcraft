@@ -107,6 +107,9 @@ pub struct UiState {
     /// The track in the Output window.
     #[serde(skip)]
     pub output_window: Option<TrackId>,
+    /// The console's single-channel fader floating above the Edit window.
+    #[serde(skip)]
+    pub edit_fader_track: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
     pub show_automation: bool,
@@ -187,6 +190,7 @@ impl Default for UiState {
             plugin_windows: Vec::new(),
             send_window: None,
             output_window: None,
+            edit_fader_track: None,
             audiosuite: None,
             status: String::new(),
             show_automation: false,
