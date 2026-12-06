@@ -678,10 +678,7 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
 /// Console fader and its temporary I/O drag handle.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
-    if !app.is_playing() {
-        app.stopped_volume_overrides.insert(id);
-    }
-    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+    commit_volume(app, id, db);
 }
 
 /// The fader and its meter.
@@ -723,6 +720,15 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32, s
     }
 }
 
+/// Commit a manual level from a Mix-strip control. While stopped, keep that manual level on
+/// screen until the next playback start lets Read automation take over again.
+fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
+    if !app.is_playing() {
+        app.stopped_volume_overrides.insert(id);
+    }
+    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+}
+
 /// Volume readout, kind label and name plate.
 fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let StripCtx { track, id, x0, inner_w, r, w, selected, .. } = *cx;
@@ -746,10 +752,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         },
     );
     if let Some(db) = entered {
-        if !app.is_playing() {
-            app.stopped_volume_overrides.insert(id);
-        }
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+        commit_volume(app, id, db);
     }
     let kind = match track.kind {
         TrackKind::Audio => "audio",
@@ -862,15 +865,77 @@ mod tests {
         lane.set_point(480, 0.0);
         app.run("edit.select", json!({"tracks": [id.0], "start": 240, "end": 240})).unwrap();
 
-        app.run("mix.volume", json!({"track": id.0, "db": -3.0})).unwrap();
-        app.stopped_volume_overrides.insert(id);
         let track = app.engine.session().track(id).unwrap();
-        assert_eq!(mixer_display_volume_db(&app, track, id), -3.0, "the typed static value remains visible while stopped");
+        assert_eq!(mixer_display_volume_db(&app, track, id), -6.0);
+        assert_eq!(track.mixer.volume_db, -3.0);
 
-        app.engine.transport.position = 240;
-        app.engine.transport.playing = true;
+        super::commit_volume(&mut app, id, -9.0);
+        assert!(app.stopped_volume_overrides.contains(&id));
+        let track = app.engine.session().track(id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, id), -9.0, "the typed static value remains visible while stopped");
+        assert_eq!(track.mixer.volume_db, -9.0);
+
+        app.engine.transport_requests.push(crate::TransportRequest::PlayFrom(240));
+        app.handle_transport(0.0);
+        assert!(app.is_playing());
+        assert_eq!(app.position(), 240);
+        assert!(app.stopped_volume_overrides.is_empty());
         let track = app.engine.session().track(id).unwrap();
         assert_eq!(mixer_display_volume_db(&app, track, id), -6.0, "Read automation takes over when playback begins");
+        assert_eq!(track.mixer.volume_db, -9.0, "playback must not overwrite the stored manual level");
+    }
+
+    #[test]
+    fn a_stopped_mix_fader_drag_holds_its_level_until_playback() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+        let track = app.engine.session_mut().track_mut(id).unwrap();
+        track.mixer.automation_mode = AutomationMode::Read;
+        let lane = track.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, -12.0);
+        lane.set_point(480, 0.0);
+        app.run("edit.select", json!({"tracks": [id.0], "start": 240, "end": 240})).unwrap();
+        app.ui.window = crate::MainWindow::Mix;
+
+        let mut h = Harness::builder().with_size(vec2(900.0, 700.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut crate::SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let fader = h.get_by_label("Vocal level").rect();
+        let from = fader.center();
+        let to = from - vec2(0.0, 40.0);
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(Event::PointerMoved(to));
+        h.step();
+        h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.step();
+
+        let held = h.state().engine.session().track(id).unwrap().mixer.volume_db;
+        assert!(held > -6.0, "the drag changed the level from the Read lane's stopped value");
+        assert!(h.state().stopped_volume_overrides.contains(&id), "releasing the Mix fader preserves the stopped manual level");
+        let stopped_display = h.get_by_label("Vocal level").accesskit_node().numeric_value().unwrap() as f32;
+        assert!((stopped_display - held).abs() < 0.01, "after release the fader still displays its manual level");
+
+        h.state_mut().engine.transport_requests.push(crate::TransportRequest::PlayFrom(240));
+        h.step();
+        assert!(h.state().is_playing());
+        assert!(h.state().stopped_volume_overrides.is_empty(), "normal playback clears the stopped manual hold");
+        let playback_display = h.get_by_label("Vocal level").accesskit_node().numeric_value().unwrap() as f32;
+        assert!(playback_display < held - 0.5, "Read automation retakes the fader display when playback starts");
+        assert_eq!(h.state().engine.session().track(id).unwrap().mixer.volume_db, held, "playback does not overwrite the manual level");
     }
 
     #[test]
