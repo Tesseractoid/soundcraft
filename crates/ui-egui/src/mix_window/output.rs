@@ -15,7 +15,7 @@ pub(crate) fn output_window(app: &mut SoundApp, ctx: &egui::Context) {
     // last frame, because egui closes them before this runs.
     let busy_id = egui::Id::unique("output_window_escape");
     let busy = ctx.data(|d| d.get_temp(busy_id)).unwrap_or(false) || app.dialogs.open.is_some() || app.ui.show_search;
-    if !busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !busy && crate::framework::escape_pressed(ctx) {
         app.ui.output_window = None;
     }
     output_window_contents(app, ctx);
@@ -153,7 +153,7 @@ mod tests {
         app.run("view.edit_io", json!({})).unwrap();
         app.run("track.height", json!({"tracks": ["Kick"], "height": "medium"})).unwrap();
         let kick = app.engine.session().track_by_name("Kick").unwrap().id;
-        let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(ui.ctx());
                 app.ui(ui);
@@ -166,6 +166,42 @@ mod tests {
 
     fn kick_mixer(h: &Harness<'_, SoundApp>, kick: TrackId) -> soundcraft_model::Mixer {
         h.state().engine.session().track(kick).unwrap().mixer.clone()
+    }
+
+    #[test]
+    fn output_window_controls_change_the_correct_track() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().ui.output_window = Some(kick);
+        h.run_steps(2);
+        let before = kick_mixer(&h, kick);
+        let from = h.get_by_label("Kick output level").rect().center();
+        let to = from - egui::vec2(0.0, 40.0);
+        h.input_mut().events.push(egui::Event::PointerMoved(from));
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerMoved(to));
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert!(kick_mixer(&h, kick).volume_db > before.volume_db + 0.5);
+        h.get_by_label("Kick output mute").click();
+        h.run_steps(2);
+        assert_eq!(kick_mixer(&h, kick).mute, !before.mute);
+        h.get_by_label("Kick output solo").click();
+        h.run_steps(2);
+        assert_eq!(kick_mixer(&h, kick).solo, !before.solo);
     }
 
     /// Opens Kick's Output window, clicks its volume readout and replaces the text with `text`,
@@ -208,6 +244,28 @@ mod tests {
         h.get_by_label("Console fader for Kick").click();
         h.run_steps(2);
         assert_eq!(h.state().ui.edit_fader_track, None, "a second click closes it");
+    }
+
+    #[test]
+    fn floating_console_fader_closes_with_its_track_session_and_window_commands() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.get_by_label("Console fader for Kick").click();
+        h.run_steps(2);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.edit_fader_track, None, "Escape closes the fader");
+        for command in ["window.close", "window.hide_floating", "session.new"] {
+            h.state_mut().ui.edit_fader_track = Some(kick);
+            h.state_mut().run(command, json!({})).unwrap();
+            h.run_steps(2);
+            assert_eq!(h.state().ui.edit_fader_track, None, "{command} closes the fader");
+        }
+        let id = h.state_mut().engine.session_mut().add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Temporary"));
+        h.state_mut().ui.edit_fader_track = Some(id);
+        h.state_mut().run("track.delete", json!({"tracks": [id.0]})).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.edit_fader_track, None, "deleting the track closes the fader");
     }
 
     /// Escape closes the Output window, and so does deleting its track.
