@@ -1,4 +1,4 @@
-use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
@@ -86,7 +86,7 @@ fn header_keys_freeze_silence_and_show_automation() {
 
     // The fader button beside the Output selector opens Kick's Output window (#1392).
     click(&mut h, at(HEADER_W + 81.5, 29.5));
-    assert_eq!(h.state().ui.output_window, Some(kick_id));
+    assert_eq!(h.state().ui.edit_fader_track, Some(kick_id));
     assert_eq!(h.state().ui.window, MainWindow::Edit);
 }
 
@@ -203,15 +203,6 @@ fn track(h: &Harness<'_, SoundApp>, name: &str) -> Track {
     h.state().engine.session().track_by_name(name).cloned().unwrap()
 }
 
-/// The open popup (the only foreground layer while one is open).
-fn popup_rect(h: &Harness<'_, SoundApp>) -> Rect {
-    let rects: Vec<Rect> = h.ctx.memory(|m| {
-        m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Foreground).filter_map(|l| m.area_rect(l.id)).collect()
-    });
-    assert_eq!(rects.len(), 1, "expected exactly one popup, found {}", rects.len());
-    rects[0]
-}
-
 /// Press at `from`, drag to `to` in four moves and release. `during` runs after each move, button down.
 fn drag(h: &mut Harness<'_, SoundApp>, from: Pos2, to: Pos2, mut during: impl FnMut(&mut Harness<'_, SoundApp>)) {
     let modifiers = Modifiers::NONE;
@@ -266,7 +257,7 @@ fn alt_click_on_a_stereo_tracks_pan_resets_both_panners_in_one_step() {
 }
 
 #[test]
-fn clicking_the_volume_readout_opens_a_fader_whose_drag_is_one_undo_step() {
+fn dragging_the_volume_readout_shows_a_temporary_fader_and_is_one_undo_step() {
     let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
     let db = kick(&h).mixer.volume_db;
     let before = undo_steps(&h);
@@ -274,18 +265,17 @@ fn clicking_the_volume_readout_opens_a_fader_whose_drag_is_one_undo_step() {
 
     // The readout is a button named after its track and its value.
     let readout = h.get_by_label("Kick volume -3.0").rect().center();
-    click(&mut h, readout);
-    assert!(egui::Popup::is_any_open(&h.ctx), "the click didn't open the fader");
-    assert_eq!(kick(&h).mixer.volume_db, db, "opening the fader changed the volume");
-
-    // The popup floats over the timeline: a drag in it must not also select or move anything there.
+    // The temporary fader is grabbed directly from the readout.
     let edit = h.state().engine.session().edit.clone();
-    // The fader fills the bottom of the popup and moves by drag distance, so any point on it will do.
-    let popup = popup_rect(&h);
-    let from = pos2(popup.center().x, popup.max.y - 50.0);
+    let from = readout;
+    let foreground = |h: &Harness<'_, SoundApp>| {
+        h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Foreground).count())
+    };
+    let before_areas = foreground(&h);
     let mut gestures = 0;
     drag(&mut h, from, from - vec2(0.0, 60.0), |h| {
         assert!(matches!(h.state().gesture, Some(Gesture::Fader { track, .. }) if track == id), "the drag isn't a Fader gesture");
+        assert!(foreground(h) > before_areas, "the fader is visible while dragging");
         gestures += 1;
     });
     assert_eq!(gestures, 4);
@@ -294,22 +284,17 @@ fn clicking_the_volume_readout_opens_a_fader_whose_drag_is_one_undo_step() {
     let after = h.state().engine.session().edit.clone();
     assert!(after.selection == edit.selection && after.selected_tracks == edit.selected_tracks, "the drag leaked through to the timeline");
     assert!(h.state().gesture.is_none(), "the gesture outlived the drag");
-    assert!(egui::Popup::is_any_open(&h.ctx), "releasing the fader closed it");
+    assert_eq!(foreground(&h), before_areas, "the temporary fader closes on release");
 
     h.state_mut().engine.undo();
     assert_eq!(kick(&h).mixer.volume_db, db, "one undo should restore the volume from before the drag");
-
-    click(&mut h, pos2(800.0, 990.0));
-    assert!(!egui::Popup::is_any_open(&h.ctx), "a click outside left the fader open");
 }
 
 #[test]
-fn the_popup_fader_writes_touch_automation() {
+fn the_temporary_fader_writes_touch_automation() {
     let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
     h.state_mut().run("mix.automation_mode", json!({"track": id.0, "mode": "touch"})).unwrap();
-    click(&mut h, vol_at(row));
-    let popup = popup_rect(&h);
-    let from = pos2(popup.center().x, popup.max.y - 50.0);
+    let from = vol_at(row);
 
     h.state_mut().engine.transport.playing = true;
     drag(&mut h, from, from - vec2(0.0, 60.0), |h| {
@@ -349,11 +334,12 @@ fn clicking_the_pan_readout_opens_one_slider_on_mono_and_two_on_stereo() {
 }
 
 #[test]
-fn a_value_typed_in_the_fader_popup_sets_the_volume() {
+fn a_value_typed_in_the_floating_fader_sets_the_volume() {
     let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
-    click(&mut h, vol_at(row));
-    let popup = popup_rect(&h);
-    click(&mut h, pos2(popup.center().x, popup.min.y + 14.0));
+    click(&mut h, pos2(row[0] + HEADER_W + 81.5, row[1] + 29.5));
+    let fader = h.get_by_label("Kick level").rect();
+    let readout = pos2(fader.center().x, fader.bottom() + 10.0);
+    click(&mut h, readout);
     let key = |key, modifiers| {
         [
             Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },

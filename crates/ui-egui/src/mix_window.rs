@@ -8,7 +8,7 @@ use crate::widgets::{
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_model::{AutoParam, ChannelFormat, Route, SurroundPan, Track, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, AutomationMode, ChannelFormat, Route, SurroundPan, Track, TrackId, TrackKind};
 
 mod output;
 mod plugin_menu;
@@ -16,7 +16,7 @@ mod routing;
 mod sends;
 mod slots;
 
-pub(crate) use output::{output_window, toggle_output_window};
+pub(crate) use output::output_window;
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]
@@ -31,6 +31,51 @@ pub fn strip_width(narrow: bool) -> f32 {
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     crate::docking::show(app, ui, crate::MainWindow::Mix);
+}
+
+/// A complete, single-track fader that floats over the Edit window. This calls the same section
+/// painters as a normal Mix strip, so there is one source of truth for its controls and layout.
+pub(crate) fn edit_fader_window(app: &mut SoundApp, ctx: &egui::Context) {
+    let busy_id = egui::Id::unique("edit_fader_escape");
+    let busy = ctx.data(|d| d.get_temp(busy_id)).unwrap_or(false) || app.dialogs.open.is_some() || app.ui.show_search;
+    if !busy && crate::framework::escape_pressed(ctx) {
+        app.ui.edit_fader_track = None;
+    }
+    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused();
+    ctx.data_mut(|d| d.insert_temp(busy_id, busy));
+    let Some(id) = app.ui.edit_fader_track else { return };
+    let Some(track) = app.engine.session_arc().track(id).cloned() else {
+        app.ui.edit_fader_track = None;
+        return;
+    };
+    let mut open = true;
+    let title = format!("Fader · {}", track.name);
+    egui::Window::new(title)
+        .id(egui::Id::unique(("edit_fader", id.0)))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(vec2(112.0, 470.0))
+        .show(ctx, |ui| {
+            let r = ui.max_rect();
+            let w = strip_width(false).min(r.width());
+            let r = Rect::from_center_size(r.center(), vec2(w, r.height()));
+            let x0 = r.min.x + 4.0;
+            let cx = StripCtx { track: &track, id, r, w, x0, inner_w: w - 8.0, narrow: false, selected: true, views: vec!["io".into()], all: false };
+            let t = Tokens::current();
+            vgradient(ui.painter(), r, shade(t.strip_selected, 0.06), t.strip_selected);
+            ui.painter().vline(r.min.x + 0.5, r.y_range(), Stroke::new(1.0, t.edge_light));
+            let mut y = r.min.y + 4.0;
+            y = io_section(app, ui, &cx, y);
+            y = pan_section(app, ui, &cx, y);
+            y = toggle_rows(app, ui, &cx, y);
+            fader_and_meter(app, ui, &cx, y);
+            name_and_readout(app, ui, &cx);
+            ui.ctx().request_repaint();
+        });
+    if !open {
+        app.ui.edit_fader_track = None;
+    }
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
@@ -581,6 +626,45 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     y
 }
 
+/// The level shown by a fader. Read automation owns the display during playback, except while
+/// the user is actively writing with a fader; a manual value entered while stopped stays visible
+/// until playback begins again.
+fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool) -> f32 {
+    if !overrides_automation
+        && track.mixer.automation_mode.reads()
+        && track.mixer.automation_mode != AutomationMode::Write
+        && let Some(lane) = track.lane(&AutoParam::Volume)
+        && !lane.points.is_empty()
+    {
+        return lane.value_at(position, track.mixer.volume_db);
+    }
+    track.mixer.volume_db
+}
+
+fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
+    matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id)
+}
+
+fn fader_overrides_automation(grabbed: bool, mode: AutomationMode, latched: bool) -> bool {
+    grabbed || matches!(mode, AutomationMode::Latch | AutomationMode::TouchLatch) && latched
+}
+
+pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
+    displayed_volume_db(
+        track,
+        app.position(),
+        fader_overrides_automation(fader_is_grabbed(app, id), track.mixer.automation_mode, app.touched.contains(&id))
+            || !app.is_playing() && app.stopped_volume_overrides.contains(&id),
+    )
+}
+
+/// The one path used by every on-screen representation of a track fader, including the floating
+/// Console fader and its temporary I/O drag handle.
+pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
+    app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    commit_volume(app, id, db);
+}
+
 /// The fader and its meter.
 fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
@@ -591,8 +675,7 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
     let display_db = mixer_display_volume_db(app, track, id);
     if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
-        app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
-        commit_volume(app, id, db);
+        move_track_fader(app, id, track.mixer.volume_db, db);
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
     let slot = fader_slot(fr);
@@ -619,42 +702,6 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     if md.gr > 0.1 {
         ui.painter().text(pos2(mr.center().x, mr.min.y - 3.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(8.0), t.meter_yellow);
     }
-}
-
-/// The level shown by a Mix fader. Playback reads the volume lane in every automation mode
-/// except Off and Write; mirror that evaluated value here without changing the stored fader.
-/// A fader that is actively writing keeps showing its manual position so Touch/Latch rides
-/// remain controllable.
-fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool) -> f32 {
-    if !overrides_automation
-        && track.mixer.automation_mode.reads()
-        && track.mixer.automation_mode != soundcraft_model::AutomationMode::Write
-        && let Some(lane) = track.lane(&AutoParam::Volume)
-        && !lane.points.is_empty()
-    {
-        return lane.value_at(position, track.mixer.volume_db);
-    }
-    track.mixer.volume_db
-}
-
-fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
-    matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id)
-}
-
-/// Latch keeps writing after mouse-up, so it must keep the fader on its manual value for the
-/// remainder of the pass. Before a Latch fader has been touched, it still follows playback.
-fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationMode, latched: bool) -> bool {
-    grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
-}
-
-/// Both Mix displays follow playback while running and the edit insertion while stopped.
-pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
-    displayed_volume_db(
-        track,
-        app.position(),
-        fader_overrides_automation(fader_is_grabbed(app, id), track.mixer.automation_mode, app.touched.contains(&id))
-            || !app.is_playing() && app.stopped_volume_overrides.contains(&id),
-    )
 }
 
 /// Commit a manual level from a Mix-strip control. While stopped, keep that manual level on
@@ -780,7 +827,6 @@ mod tests {
         lane.set_point(0, -12.0);
         lane.set_point(480, 0.0);
 
-        // Selecting moves the stopped edit insertion but deliberately leaves the playhead alone.
         app.run("edit.select", json!({"tracks": [id.0], "start": 240, "end": 240})).unwrap();
         assert_eq!(app.engine.transport.position, 0, "the test did not locate the transport");
         assert_eq!(app.position(), 240);

@@ -13,6 +13,7 @@ impl SoundApp {
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;
+        self.ui.edit_fader_track = None;
         self.dialogs.session_replaced();
     }
 
