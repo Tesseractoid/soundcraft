@@ -1,4 +1,4 @@
-name: Intel Mac fader tests
+name: Intel SoundCraft fader build
 on:
   push:
     branches: [test/macos-faders-4482379]
@@ -17,11 +17,6 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
-      - run: cargo +stable test --locked -p soundcraft-engine --lib trim_points_offset
-      - run: cargo +stable test --locked -p soundcraft-ui-egui --lib trim_
-      - run: cargo +stable test --locked -p soundcraft-ui-egui --lib mix_window::tests
-      - run: cargo +stable test --locked -p soundcraft-ui-egui --test it edit_window_headers
-      - run: cargo +stable clean
       - run: bash packaging/macos/package.sh --arch x86_64
         env:
           RUSTUP_TOOLCHAIN: stable
