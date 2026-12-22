@@ -38,6 +38,7 @@ impl SoundApp {
         if self.engine.transport.playing {
             self.leave_pass(self.engine.transport.position);
         }
+        self.reset_trim_pass();
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
@@ -104,6 +105,7 @@ impl SoundApp {
         // An automation pass ends here, not on the next frame: a Play queued after this Stop
         // starts a new pass instead of carrying this one on.
         self.write_automation();
+        self.reset_trim_pass();
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
@@ -467,9 +469,15 @@ impl SoundApp {
 
     /// Each track's fader and send levels as the pass starts: what its lanes with no points play.
     fn remember_levels(&mut self) {
-        let levels = &mut self.write_pass.levels;
         for t in &self.engine.session().tracks {
+            let trim = self.volume_trim_active(t);
+            let levels = &mut self.write_pass.levels;
             levels.insert((t.id, "volume".to_string()), t.mixer.volume_db);
+            if trim {
+                // An empty trim lane leaves the original ride untouched, even if the fader
+                // has already moved by the time the first automation tick is processed.
+                levels.insert((t.id, "volume_trim".to_string()), 0.0);
+            }
             for (slot, s) in t.mixer.sends.iter().enumerate() {
                 if let Some(s) = s {
                     levels.insert((t.id, send_lane(slot)), s.level_db);
@@ -502,7 +510,11 @@ impl SoundApp {
         for t in &self.engine.session().tracks {
             let m = t.mixer.automation_mode;
             if writes(m, dragging && fader_track == Some(t.id), self.touched.contains(&t.id)) {
-                points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
+                let (param, value) = match self.volume_trim.get(&t.id) {
+                    Some(db) if self.volume_trim_active(t) => ("volume_trim", *db),
+                    _ => ("volume", t.mixer.volume_db),
+                };
+                points.push((t.id, param.to_string(), value, m));
                 self.touched.insert(t.id);
             }
             for (slot, s) in t.mixer.sends.iter().enumerate() {
@@ -528,7 +540,7 @@ impl SoundApp {
         if self.write_pass.writing.contains_key(&key) {
             return false;
         }
-        let Some(p) = soundcraft_model::AutoParam::parse(param) else { return false };
+        let Some(p) = super::pass_param(param) else { return false };
         let (lane, cut) = match self.write_pass.returning.iter().position(|r| r.0 == key) {
             Some(i) => {
                 let (_, lane, back) = self.write_pass.returning.remove(i);
@@ -562,7 +574,10 @@ impl SoundApp {
     /// A track's fader or send level now.
     fn level_now(&self, t: TrackId, param: &str) -> Option<f32> {
         let mixer = &self.engine.session().track(t)?.mixer;
-        match soundcraft_model::AutoParam::parse(param)? {
+        if param == "volume_trim" {
+            return self.volume_trim.get(&t).copied();
+        }
+        match super::pass_param(param)? {
             soundcraft_model::AutoParam::Volume => Some(mixer.volume_db),
             soundcraft_model::AutoParam::SendLevel(i) => mixer.sends.get(usize::from(i))?.as_ref().map(|s| s.level_db),
             _ => None,
@@ -610,7 +625,7 @@ impl SoundApp {
     /// `back`, at `step`: see [`Self::cut_glides`]. Returns false if the glide had already ended.
     fn cut_glide(&mut self, t: TrackId, param: &str, lane: &soundcraft_model::AutomationLane, back: Samples, step: Samples) -> bool {
         let last = step.saturating_sub(1);
-        let Some(p) = soundcraft_model::AutoParam::parse(param).filter(|_| back >= step) else { return false };
+        let Some(p) = super::pass_param(param).filter(|_| back >= step) else { return false };
         let Some(level) = self.write_pass.levels.get(&(t, param.to_string())).copied().or_else(|| self.level_now(t, param)) else { return false };
         let reached = self.engine.session().track(t).and_then(|tr| tr.lane(&p)).map_or(level, |l| l.value_at(last, level));
         let clear = serde_json::json!({"track": t.0, "param": param, "start": step, "end": back.saturating_add(1)});

@@ -3,8 +3,8 @@ use super::tracks::{
     FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
 };
 use super::{
-    Align2, AutoParam, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui,
-    bold, groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
+    Align2, AutoParam, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold,
+    groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
 
 /// Draw one track header: resize edge, selection and context menu, options control, automation-lane toggle,
@@ -348,21 +348,18 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
             _ => t.text_dim,
         };
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
+        let trim = app.volume_trim_active(track).then(|| crate::mix_window::trim_label(mode, true));
         let aresp = header_selector(
             ui,
             at(17.0 + inset, 39.0, 105.0 - inset, 17.0),
             ui.scope_id().with(("auto_mode", id.0)),
-            crate::localization::text(mode.label()),
+            trim.as_deref().unwrap_or_else(|| crate::localization::text(mode.label())),
             col,
             true,
             &mode_name,
         );
         egui::Popup::menu(&aresp).show(|ui| {
-            for m in soundcraft_model::AutomationMode::ALL {
-                if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
-                    let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
-                }
-            }
+            crate::mix_window::automation_menu(app, ui, track);
         });
     }
 }
@@ -419,21 +416,18 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
             _ => t.text_dim,
         };
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
+        let trim = app.volume_trim_active(track).then(|| crate::mix_window::trim_label(mode, true));
         let aresp = header_selector(
             ui,
             at(63.0, 57.0, 59.0, 17.0),
             ui.scope_id().with(("auto_mode", id.0)),
-            crate::localization::text(mode.label()),
+            trim.as_deref().unwrap_or_else(|| crate::localization::text(mode.label())),
             col,
             true,
             &mode_name,
         );
         egui::Popup::menu(&aresp).show(|ui| {
-            for m in soundcraft_model::AutomationMode::ALL {
-                if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
-                    let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
-                }
-            }
+            crate::mix_window::automation_menu(app, ui, track);
         });
     }
 }
@@ -849,13 +843,19 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let pan_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 15.0..=vr.max.y - 1.5).shrink2(vec2(1.5, 0.0));
         let display_db = crate::mix_window::mixer_display_volume_db(app, track, id);
         let vol_text = crate::widgets::db_text(display_db);
+        let trimming = app.volume_trim_active(track);
+        let vol_name = if trimming { crate::localized_format!("{} trim level", track.name) } else { format!("{} volume", track.name) };
         let vol = readout_button(
             &ui,
             vol_row,
             ui.scope_id().with(("vol", id.0)),
-            &format!("{} volume", track.name),
+            &vol_name,
             &vol_text,
-            "Volume: hold and drag to adjust, right-click or press Enter for numeric entry, Alt-click for 0 dB",
+            if trimming {
+                crate::mix_window::trim_hint()
+            } else {
+                "Volume: hold and drag to adjust, right-click or press Enter for numeric entry, Alt-click for 0 dB"
+            },
         );
         let pan_resp = pannable.then(|| {
             readout_button(
@@ -868,7 +868,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
-        if vol.clicked() && alt && m.volume_db.abs() > f32::EPSILON {
+        if vol.clicked() && alt && !trimming && m.volume_db.abs() > f32::EPSILON {
             // Merged, so a reset during an automation pass joins the pass's undo step; the merge ends by itself on the next frame.
             let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": 0.0}), &format!("fader:{}", id.0));
         }
@@ -878,14 +878,17 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         {
             reset_pan(app, track);
         }
-        for (y, label, value) in [(7.5, "vol", vol_text), (22.0, "pan", pan)] {
+        let volume_label = if trimming { crate::localization::text("Trim") } else { "vol" };
+        for (y, label, value) in [(7.5, volume_label, vol_text), (22.0, "pan", pan)] {
             ui.painter().text(pos2(vr.min.x + 7.0, vr.min.y + y), Align2::LEFT_CENTER, label, bold(10.0), ink);
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, value, bold(10.0), ink);
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, Color32::from_gray(35)));
         temporary_volume_drag(app, &vol, track, !alt);
-        let entry = vol.secondary_clicked() || (vol.clicked() && !vol.clicked_by(egui::PointerButton::Primary));
-        readout_popup(&vol, false).open_memory((entry && !alt).then_some(egui::SetOpenCommand::Toggle)).show(|ui| volume_fader(app, ui, track));
+        if !trimming {
+            let entry = vol.secondary_clicked() || (vol.clicked() && !vol.clicked_by(egui::PointerButton::Primary));
+            readout_popup(&vol, false).open_memory((entry && !alt).then_some(egui::SetOpenCommand::Toggle)).show(|ui| volume_fader(app, ui, track));
+        }
         if let Some(resp) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
         }
@@ -953,12 +956,11 @@ fn reset_pan(app: &mut SoundApp, track: &Track) {
 }
 
 /// The volume popup: a fader like the Mix window's, over a readout that takes a typed value.
-/// A drag is one undo step and goes through [`Gesture::Fader`], so Touch and Latch automation write it.
+/// A drag is one undo step and goes through [`crate::Gesture::Fader`], so Touch and Latch automation write it.
 fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     let t = Tokens::current();
     let id = track.id;
     let db = crate::mix_window::mixer_display_volume_db(app, track, id);
-    let key = format!("fader:{}", id.0);
     let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
     let readout_id = ui.scope_id().with(("io-vol", id.0));
@@ -975,20 +977,13 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
         },
     );
     if let Some(db) = typed {
-        if !app.is_playing() {
-            app.stopped_volume_overrides.insert(id);
-        }
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &key);
+        crate::mix_window::commit_volume(app, id, db);
     }
     ui.add_space(4.0);
     // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
     if let Some(moved) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name)) {
-        app.gesture = Some(Gesture::Fader { track: id, start_db: db });
-        if !app.is_playing() {
-            app.stopped_volume_overrides.insert(id);
-        }
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": moved}), &key);
+        crate::mix_window::move_track_fader(app, id, db, moved);
     }
 }
 

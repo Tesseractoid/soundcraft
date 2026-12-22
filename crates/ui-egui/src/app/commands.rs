@@ -131,6 +131,9 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
             Ok(v) => {
+                if !self.volume_trim.is_empty() && matches!(id, "mix.automation_mode" | "edit.undo" | "edit.redo" | "track.delete") {
+                    self.reset_trim_pass();
+                }
                 self.dialogs.session_changed(self.engine.session());
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);

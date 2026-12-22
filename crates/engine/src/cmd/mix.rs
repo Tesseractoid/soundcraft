@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id>, at, value, from?}",
+            "{track?, param: volume|volume_trim|pan|mute|send_a_level|plugin:a:<id>, at, value, from?}",
             has_selection,
             set_point
         ),
@@ -1197,6 +1197,9 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn lane_param(p: &Value, cmd: &str) -> Result<AutoParam> {
+    if str_param(p, "param") == Some("volume_trim") {
+        return Ok(super::trim_param());
+    }
     str_param(p, "param").map_or(Ok(AutoParam::Volume), |s| AutoParam::parse(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
 
