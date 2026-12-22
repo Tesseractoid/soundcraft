@@ -1940,6 +1940,63 @@ fn kick_volume(app: &SoundApp, at: soundcraft_time::Samples) -> f32 {
     app.engine.session().track_by_name("Kick").unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap().value_at(at, 0.0)
 }
 
+/// The volume ride is moving during both passes. Neither the static fader nor the original
+/// breakpoints should change when the trim fader is moved.
+#[test]
+fn latch_trim_rides_only_the_offset_until_stop() {
+    for mode in ["latch", soundcraft_model::AutomationMode::TouchLatch.label()] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        let base = |app: &SoundApp| {
+            let t = app.engine.session().track(kick).unwrap();
+            let lane = t.lane(&soundcraft_model::AutoParam::Volume).unwrap();
+            (t.mixer.volume_db, lane.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>())
+        };
+        let before = base(&app);
+        app.set_volume_trim(kick, true);
+        app.run("transport.locate", json!({"at": 9 * sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 4);
+        let start = app.engine.transport.position;
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, kick, 0.0, 3.0);
+        play_frames(&mut app, 4);
+        let_go(&mut app);
+        play_frames(&mut app, 15);
+        let stop = stop_pass(&mut app);
+        assert_eq!(base(&app), before);
+        let trim = app.engine.session().track(kick).unwrap().lane(&crate::app::volume_trim_param()).unwrap();
+        assert_eq!(trim.value_at(start, 0.0), 0.0);
+        assert_eq!(trim.value_at(stop, 0.0), 3.0);
+        assert_eq!(trim.value_at(stop + 1, 0.0), 0.0);
+        app.engine.undo();
+        assert!(app.engine.session().track(kick).unwrap().lane(&crate::app::volume_trim_param()).is_none());
+        assert_eq!(base(&app), before);
+    }
+}
+
+#[test]
+fn touch_trim_glides_back_to_the_existing_offset() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("track.trim_automation_write", json!({"tracks": [kick.0], "start": sec, "end": 8 * sec, "db": -2.0})).unwrap();
+    app.set_volume_trim(kick, true);
+    app.run("transport.locate", json!({"at": 2 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 4);
+    app.pointer_down = true;
+    crate::mix_window::move_track_fader(&mut app, kick, -2.0, 2.0);
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    let release = app.engine.transport.position;
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    let trim = app.engine.session().track(kick).unwrap().lane(&crate::app::volume_trim_param()).unwrap();
+    assert_eq!(trim.value_at(release, 0.0), 2.0);
+    let mid = trim.value_at(release + sec / 10, 0.0);
+    assert!(mid > -2.0 && mid < 2.0, "returning to the original trim curve ({mid})");
+    assert_eq!(trim.value_at(release + sec / 2, 0.0), -2.0);
+    assert_eq!(kick_volume(&app, release), -10.0);
+}
+
 /// Latch writes up to the stop point and then steps straight back to the curve that was there,
 /// instead of ramping from the stop point to the next old breakpoint. The mode stays Latch.
 #[test]

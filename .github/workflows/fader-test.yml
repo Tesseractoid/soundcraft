@@ -6,13 +6,19 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 55
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked -p soundcraft-engine --lib trim_points_offset
+      - run: cargo +stable test --locked -p soundcraft-ui-egui --lib trim_
       - run: cargo +stable test --locked -p soundcraft-ui-egui --lib mix_window::tests
       - run: cargo +stable test --locked -p soundcraft-ui-egui --test it edit_window_headers
       - run: bash packaging/macos/package.sh --arch aarch64

@@ -81,6 +81,7 @@ impl SoundApp {
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
             stopped_volume_overrides: HashSet::new(),
+            volume_trim: HashMap::new(),
             edit_layout: edit_window::EditLayout::default(),
             midi: midi_editor::MidiEditorState::default(),
             ops: ops_windows::OpsState::default(),
@@ -551,4 +552,62 @@ pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separ
         node.set_live(egui::accesskit::Live::Polite);
         node.set_label(announcement.to_string());
     });
+}
+
+pub(crate) use soundcraft_engine::cmd::trim_param as volume_trim_param;
+
+fn pass_param(param: &str) -> Option<soundcraft_model::AutoParam> {
+    if param == "volume_trim" { Some(volume_trim_param()) } else { soundcraft_model::AutoParam::parse(param) }
+}
+
+pub(crate) fn supports_trim(track: &soundcraft_model::Track) -> bool {
+    use soundcraft_model::{AutomationMode as M, TrackKind as K};
+    matches!(track.kind, K::Audio | K::Aux | K::Instrument) && matches!(track.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch)
+}
+
+impl SoundApp {
+    pub(crate) fn volume_trim_active(&self, track: &soundcraft_model::Track) -> bool {
+        self.volume_trim.contains_key(&track.id) && supports_trim(track)
+    }
+
+    pub(crate) fn set_volume_trim(&mut self, id: TrackId, enabled: bool) {
+        if self.is_playing() {
+            return;
+        }
+        if enabled && self.engine.session().track(id).is_some_and(supports_trim) {
+            self.volume_trim.insert(id, 0.0);
+        } else {
+            self.volume_trim.remove(&id);
+        }
+    }
+
+    fn reset_trim_pass(&mut self) {
+        let session = self.engine.session();
+        self.volume_trim.retain(|id, _| session.track(*id).is_some_and(supports_trim));
+    }
+
+    pub(crate) fn trim_display_db(&self, track: &soundcraft_model::Track) -> Option<f32> {
+        use soundcraft_model::AutomationMode as M;
+        if !self.volume_trim_active(track) {
+            return None;
+        }
+        let held = matches!(self.gesture, Some(Gesture::Fader { track: id, .. }) if id == track.id);
+        let latched = matches!(track.mixer.automation_mode, M::Latch | M::TouchLatch) && self.touched.contains(&track.id);
+        if self.is_playing() && (held || latched) {
+            return self.volume_trim.get(&track.id).copied();
+        }
+        Some(track.lane(&volume_trim_param()).map_or(0.0, |lane| lane.value_at(self.position(), 0.0)))
+    }
+
+    pub(crate) fn adjust_volume_trim(&mut self, id: TrackId, db: f32) -> bool {
+        if !self.engine.session().track(id).is_some_and(|track| self.volume_trim_active(track)) {
+            return false;
+        }
+        if !self.is_playing() {
+            self.ui.status = crate::localization::text("Start playback to write volume trim").into();
+        } else if db.is_finite() {
+            self.volume_trim.insert(id, db.clamp(-144.0, 12.0));
+        }
+        true
+    }
 }

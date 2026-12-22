@@ -39,7 +39,8 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     // never reaches a track of the new one with the same id.
     let doc = app.doc_epoch;
     let mut open = true;
-    egui::Window::new(format!("{name} · Output"))
+    let title = if app.volume_trim_active(&track) { crate::localized_format!("{} · Output · Trim", name) } else { format!("{name} · Output") };
+    egui::Window::new(title)
         .id(egui::Id::unique("output_window"))
         .open(&mut open)
         .auto_sized()
@@ -112,33 +113,34 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 let display_db = mixer_display_volume_db(app, &track, id);
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
-                if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level")) {
-                    app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
-                    if !app.is_playing() {
-                        app.stopped_volume_overrides.insert(id);
-                    }
-                    // The strip's merge key: one undo step for a drag, whichever fader it uses.
-                    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+                let trimming = app.volume_trim_active(&track);
+                let label = if trimming { crate::localized_format!("{} output trim level", name) } else { format!("{name} output level") };
+                if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &label)
+                    && (!trimming || ui.input(|i| i.pointer.primary_down()))
+                {
+                    let start = app.trim_display_db(&track).unwrap_or(track.mixer.volume_db);
+                    super::move_track_fader(app, id, start, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
-                let (_, typed) = editable_readout(
-                    ui,
-                    rr,
-                    ui.scope_id().with(("output_volume_value", doc, id.0)),
-                    Readout {
-                        name: &format!("{name} output volume"),
-                        display: &db_text(display_db),
-                        edit_initial: &format!("{display_db:.1}"),
-                        parse: parse_db,
-                        reset: 0.0,
-                    },
-                );
-                if let Some(db) = typed {
-                    if !app.is_playing() {
-                        app.stopped_volume_overrides.insert(id);
+                if trimming {
+                    super::trim_readout(ui, rr, display_db);
+                } else {
+                    let (_, typed) = editable_readout(
+                        ui,
+                        rr,
+                        ui.scope_id().with(("output_volume_value", doc, id.0)),
+                        Readout {
+                            name: &format!("{name} output volume"),
+                            display: &db_text(display_db),
+                            edit_initial: &format!("{display_db:.1}"),
+                            parse: parse_db,
+                            reset: 0.0,
+                        },
+                    );
+                    if let Some(db) = typed {
+                        super::commit_volume(app, id, db);
                     }
-                    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
                 }
             });
         });

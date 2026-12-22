@@ -103,14 +103,26 @@ fn automation(app: &mut SoundApp, ctx: &egui::Context) {
                 AutomationMode::Latch,
                 AutomationMode::TouchLatch,
                 AutomationMode::Write,
-                AutomationMode::Trim,
             ] {
-                if ui.button(crate::localization::text(m.label())).clicked() {
+                let locked = app.is_playing() && tracks.iter().any(|id| app.volume_trim.contains_key(id));
+                if ui.add_enabled(!locked, egui::Button::new(crate::localization::text(m.label()))).clicked() {
                     let ids: Vec<u64> = tracks.iter().map(|t| t.0).collect();
                     let _ = app.run("mix.automation_mode", json!({"tracks": ids, "mode": m.label()}));
                 }
             }
         });
+        let eligible = !tracks.is_empty() && tracks.iter().all(|id| app.engine.session().track(*id).is_some_and(crate::app::supports_trim));
+        let mut trim = eligible && tracks.iter().all(|id| app.volume_trim.contains_key(id));
+        if crate::widgets::checkbox_enabled(ui, eligible && !app.is_playing(), &mut trim, "Volume Trim")
+            .on_disabled_hover_text(crate::localization::text(
+                "Stop playback and select audio, instrument or aux tracks in Touch, Latch or Touch/Latch.",
+            ))
+            .changed()
+        {
+            for id in &tracks {
+                app.set_volume_trim(*id, trim);
+            }
+        }
         ui.separator();
         ui.label(crate::localization::text("Enabled parameters"));
         for f in ["volume", "pan", "mute", "send level", "send pan", "send mute", "plugin"] {

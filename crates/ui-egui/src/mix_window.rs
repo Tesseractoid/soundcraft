@@ -1019,6 +1019,50 @@ pub(crate) fn has_input_selector(kind: TrackKind) -> bool {
     kind != TrackKind::Master
 }
 
+/// Both Edit and Mix use this menu so a mode change cannot leave an invisible trim enabled.
+pub(crate) fn automation_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+    use soundcraft_model::AutomationMode as Mode;
+    let id = track.id;
+    let mode = track.mixer.automation_mode;
+    let mut trimming = app.volume_trim_active(track);
+    let playing = app.is_playing();
+    let supports_trim = |m| matches!(m, Mode::Touch | Mode::Latch | Mode::TouchLatch);
+    for m in Mode::ALL {
+        if m == Mode::Trim {
+            continue;
+        }
+        let enabled = !trimming || !playing || supports_trim(m);
+        if ui.add_enabled_ui(enabled, |ui| ui.selectable_label(m == mode, crate::localization::text(m.label()))).inner.clicked() {
+            let changed = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
+            if changed.is_ok() && trimming && !supports_trim(m) {
+                app.set_volume_trim(id, false);
+            }
+        }
+    }
+    if matches!(track.kind, TrackKind::Audio | TrackKind::Aux | TrackKind::Instrument) {
+        ui.separator();
+        let label = crate::localization::text("Volume Trim");
+        let tip = crate::localization::text(
+            "Stop playback and choose Touch, Latch or Touch/Latch. During playback, move the fader to write an offset over the volume automation.",
+        );
+        let toggle = ui.add_enabled(!playing && supports_trim(mode), egui::Checkbox::new(&mut trimming, label));
+        if toggle.on_hover_text(tip).on_disabled_hover_text(tip).changed() {
+            app.set_volume_trim(id, trimming);
+        }
+    }
+}
+
+pub(crate) fn trim_label(mode: soundcraft_model::AutomationMode, compact: bool) -> String {
+    use soundcraft_model::AutomationMode as Mode;
+    let name = match mode {
+        Mode::Touch if compact => "T",
+        Mode::Latch if compact => "L",
+        Mode::TouchLatch => "T/L",
+        _ => crate::localization::text(mode.label()),
+    };
+    crate::localized_format!("Trim {}", name)
+}
+
 /// Input (except on master faders), output and automation mode selectors.
 fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
@@ -1076,8 +1120,13 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         } else {
             t.auto_write
         };
-        let full_label = crate::localized_format!("auto {}", crate::localization::text(mode.label()));
-        let label = if mode == soundcraft_model::AutomationMode::TouchLatch {
+        let trim = app.volume_trim_active(track);
+        let full_label = if trim { trim_label(mode, false) } else { crate::localized_format!("auto {}", crate::localization::text(mode.label())) };
+        let compact;
+        let label: &str = if trim {
+            compact = trim_label(mode, narrow);
+            &compact
+        } else if mode == soundcraft_model::AutomationMode::TouchLatch {
             if narrow { "t/l" } else { crate::localization::text(mode.label()) }
         } else if narrow {
             crate::localization::text(mode.label())
@@ -1093,11 +1142,7 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             SelectorLabels { name: &crate::localized_format!("Automation mode for {}", track.name), value: &full_label, tooltip: &full_label },
         );
         egui::Popup::menu(&resp).show(|ui| {
-            for m in soundcraft_model::AutomationMode::ALL {
-                if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
-                    let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
-                }
-            }
+            automation_menu(app, ui, track);
         });
         y = sec.max.y + 4.0;
     }
@@ -1252,8 +1297,13 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
     let display_db = mixer_display_volume_db(app, track, id);
-    if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
-        move_track_fader(app, id, track.mixer.volume_db, db);
+    let trimming = app.volume_trim_active(track);
+    let label = if trimming { crate::localized_format!("{} trim level", track.name) } else { format!("{} level", track.name) };
+    if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &label)
+        && (!trimming || ui.input(|i| i.pointer.primary_down()))
+    {
+        let start = app.trim_display_db(track).unwrap_or(track.mixer.volume_db);
+        move_track_fader(app, id, start, db);
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
     let slot = fader_slot(fr);
@@ -1313,6 +1363,9 @@ fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationM
 
 /// Both Mix displays follow playback while running and the edit insertion while stopped.
 pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
+    if let Some(db) = app.trim_display_db(track) {
+        return db;
+    }
     displayed_volume_db(
         track,
         app.position(),
@@ -1321,9 +1374,21 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
     )
 }
 
+pub(crate) fn trim_hint() -> &'static str {
+    crate::localization::text("Drag during playback to write Volume Trim. Numeric entry and resets are unavailable in Trim.")
+}
+
+fn trim_readout(ui: &mut Ui, r: Rect, db: f32) {
+    let text = egui::RichText::new(db_text(db)).font(regular(9.0)).color(Tokens::current().counter_text);
+    ui.put(r, egui::Label::new(text)).on_hover_text(trim_hint());
+}
+
 /// Commit a manual level from a Mix-strip control. While stopped, keep that manual level on
 /// screen until the next playback start lets Read automation take over again.
-fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
+pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
+    if app.adjust_volume_trim(id, db) {
+        return;
+    }
     if !app.is_playing() {
         app.stopped_volume_overrides.insert(id);
     }
@@ -1347,36 +1412,44 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     };
     inset(ui.painter(), vr, t.counter_bg);
     let display_db = mixer_display_volume_db(app, track, id);
-    let display = db_text(display_db);
-    let edit_initial = format!("{display_db:.1}");
-    let (_, entered) = editable_readout(
-        ui,
-        vr,
-        ui.scope_id().with(("volume-value", id.0)),
-        Readout {
-            name: &crate::localized_format!("{} volume", track.name),
-            display: &display,
-            edit_initial: &edit_initial,
-            parse: parse_db,
-            reset: 0.0,
-        },
-    );
-    if let Some(db) = entered {
-        commit_volume(app, id, db);
+    if app.volume_trim_active(track) {
+        trim_readout(ui, vr, display_db);
+    } else {
+        let display = db_text(display_db);
+        let edit_initial = format!("{display_db:.1}");
+        let (_, entered) = editable_readout(
+            ui,
+            vr,
+            ui.scope_id().with(("volume-value", id.0)),
+            Readout {
+                name: &crate::localized_format!("{} volume", track.name),
+                display: &display,
+                edit_initial: &edit_initial,
+                parse: parse_db,
+                reset: 0.0,
+            },
+        );
+        if let Some(db) = entered {
+            commit_volume(app, id, db);
+        }
     }
     // The folder button's focus ring reaches past the gap to the readout, so it goes on after the readout.
     if let Some(ring) = button_ring {
         ui.painter().add(ring);
     }
-    let kind = match track.kind {
-        TrackKind::Audio => "audio",
-        TrackKind::Aux => "aux",
-        TrackKind::Master => "master",
-        TrackKind::Midi => "midi",
-        TrackKind::Instrument => "inst",
-        TrackKind::Vca => "vca",
-        TrackKind::Folder => "folder",
-        TrackKind::Video => "video",
+    let kind = if app.volume_trim_active(track) {
+        "Trim"
+    } else {
+        match track.kind {
+            TrackKind::Audio => "audio",
+            TrackKind::Aux => "aux",
+            TrackKind::Master => "master",
+            TrackKind::Midi => "midi",
+            TrackKind::Instrument => "inst",
+            TrackKind::Vca => "vca",
+            TrackKind::Folder => "folder",
+            TrackKind::Video => "video",
+        }
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
     let nr = Rect::from_min_size(pos2(x0, bottom - 26.0), vec2(inner_w, 18.0));
@@ -1722,6 +1795,24 @@ mod tests {
         let display_db = mixer_display_volume_db(&app, track, id);
         assert_eq!(display_db, -6.0, "the fader and readout share the stopped-insertion display value");
         assert_eq!(format!("{display_db:.1}"), "-6.0", "numeric editing starts from the value shown in the readout");
+    }
+
+    #[test]
+    fn trim_drag_preserves_the_static_level_and_volume_ride() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+        let track = app.engine.session_mut().track_mut(id).unwrap();
+        track.mixer.volume_db = -3.0;
+        track.mixer.automation_mode = AutomationMode::Touch;
+        track.lane_mut(&AutoParam::Volume).set_point(0, -9.0);
+        app.set_volume_trim(id, true);
+        app.engine.transport.playing = true;
+        super::move_track_fader(&mut app, id, 0.0, 2.0);
+        let track = app.engine.session().track(id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, id), 2.0);
+        assert_eq!(track.mixer.volume_db, -3.0);
+        assert_eq!(track.lane(&AutoParam::Volume).unwrap().value_at(0, 0.0), -9.0);
+        assert!(!app.stopped_volume_overrides.contains(&id));
     }
 
     #[test]

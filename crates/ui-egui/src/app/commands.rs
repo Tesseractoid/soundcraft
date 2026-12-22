@@ -3,6 +3,12 @@ use soundcraft_engine::cmd::{send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 impl SoundApp {
+    fn refresh_trim_after_command(&mut self, id: &str) {
+        if !self.volume_trim.is_empty() && matches!(id, "mix.automation_mode" | "edit.undo" | "edit.redo" | "track.delete") {
+            self.reset_trim_pass();
+        }
+    }
+
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard.
     fn announce_clip_move(&mut self, v: &Value) {
@@ -131,6 +137,7 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
             Ok(v) => {
+                self.refresh_trim_after_command(id);
                 self.dialogs.session_changed(self.engine.session());
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
