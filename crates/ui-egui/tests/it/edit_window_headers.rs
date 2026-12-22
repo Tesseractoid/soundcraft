@@ -291,8 +291,9 @@ fn small_edit_io_keeps_routes_and_readouts_usable() {
         assert_eq!(output.y_range(), window.y_range());
         assert!(output.max.x <= window.min.x && output.max.y < volume.min.y && volume.max.y < pan.min.y);
 
-        for readout in [volume, pan] {
-            click(&mut h, readout.center());
+        // Volume uses a secondary click for the editor. The primary button owns the momentary drag.
+        for (readout, button) in [(volume, PointerButton::Secondary), (pan, PointerButton::Primary)] {
+            press(&mut h, readout.center(), button, Modifiers::NONE);
             assert!(egui::Popup::is_any_open(&h.ctx), "the {height} readout did not open");
             click(&mut h, pos2(800.0, 990.0));
             assert!(!egui::Popup::is_any_open(&h.ctx));
