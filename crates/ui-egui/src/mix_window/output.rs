@@ -4,10 +4,13 @@
 use super::routing::route_name;
 use super::sends::{Readout, editable_readout, parse_db, parse_pan};
 use super::{
-    SoundApp, Tokens, TrackKind, db_text, fader, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
+    SoundApp, Tokens, TrackId, TrackKind, db_text, fader, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
 };
-#[cfg(test)]
-use soundcraft_model::TrackId;
+
+/// Open the Output window on `track`, or close it when it already shows that track.
+pub(crate) fn toggle_output_window(app: &mut SoundApp, track: TrackId) {
+    app.ui.output_window = (app.ui.output_window != Some(track)).then_some(track);
+}
 
 /// Draw the Output window; Escape closes it, unless a menu, a text field or a dialog takes it.
 pub(crate) fn output_window(app: &mut SoundApp, ctx: &egui::Context) {
@@ -50,11 +53,15 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add_space(((ui.available_width() - 48.0) / 2.0).max(0.0));
-                        if text_toggle(ui, vec2(22.0, 18.0), "S", track.mixer.solo, t.solo, &format!("{name} output solo")).clicked() {
-                            let _ = app.run("mix.solo", json!({"track": id.0}));
+                        let solo = text_toggle(ui, vec2(22.0, 18.0), "S", track.mixer.solo, t.solo, &format!("{name} output solo"));
+                        if track.mixer.solo_safe {
+                            crate::solo_mute::mark_solo_safe(ui, &solo, track.mixer.solo);
+                        }
+                        if solo.clicked() {
+                            crate::solo_mute::solo_click(app, id, ui.input(|i| i.modifiers));
                         }
                         if text_toggle(ui, vec2(22.0, 18.0), "M", track.mixer.mute, t.mute, &format!("{name} output mute")).clicked() {
-                            let _ = app.run("mix.mute", json!({"track": id.0}));
+                            crate::solo_mute::mute_click(app, id, ui.input(|i| i.modifiers));
                         }
                     });
                 }
@@ -102,9 +109,9 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                 }
                 let (fr, _) = ui.allocate_exact_size(vec2(56.0, 220.0), egui::Sense::hover());
+                let display_db = mixer_display_volume_db(app, &track, id);
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
-                let display_db = mixer_display_volume_db(app, &track, id);
                 if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level")) {
                     app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
                     if !app.is_playing() {
@@ -168,47 +175,26 @@ mod tests {
         h.state().engine.session().track(kick).unwrap().mixer.clone()
     }
 
-    #[test]
-    fn output_window_controls_change_the_correct_track() {
-        let _palette = crate::theme::lock_test_palette();
-        let (mut h, kick) = edit_window_with_io();
-        h.state_mut().ui.output_window = Some(kick);
-        h.run_steps(2);
-        let before = kick_mixer(&h, kick);
-        let from = h.get_by_label("Kick output level").rect().center();
-        let to = from - egui::vec2(0.0, 40.0);
-        h.input_mut().events.push(egui::Event::PointerMoved(from));
+    /// Drags the pointer from `from` by `dy` points with the primary button held.
+    fn drag(h: &mut Harness<'_, SoundApp>, from: egui::Pos2, dy: f32) {
+        use egui::{Event, Modifiers, PointerButton};
+        h.input_mut().events.push(Event::PointerMoved(from));
         h.step();
-        h.input_mut().events.push(egui::Event::PointerButton {
-            pos: from,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        });
+        h.input_mut().events.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
         h.step();
-        h.input_mut().events.push(egui::Event::PointerMoved(to));
+        for i in 1..=10 {
+            h.input_mut().events.push(Event::PointerMoved(from + egui::vec2(0.0, dy * i as f32 / 10.0)));
+            h.step();
+        }
+        let to = from + egui::vec2(0.0, dy);
+        h.input_mut().events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
         h.step();
-        h.input_mut().events.push(egui::Event::PointerButton {
-            pos: to,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        h.step();
-        assert!(kick_mixer(&h, kick).volume_db > before.volume_db + 0.5);
-        h.get_by_label("Kick output mute").click();
-        h.run_steps(2);
-        assert_eq!(kick_mixer(&h, kick).mute, !before.mute);
-        h.get_by_label("Kick output solo").click();
-        h.run_steps(2);
-        assert_eq!(kick_mixer(&h, kick).solo, !before.solo);
     }
 
     /// Opens Kick's Output window, clicks its volume readout and replaces the text with `text`,
     /// leaving the draft open (not committed).
     fn open_kick_and_type_volume(h: &mut Harness<'_, SoundApp>, text: &str) {
-        let kick = h.state().engine.session().track_by_name("Kick").unwrap().id;
-        h.state_mut().ui.output_window = Some(kick);
+        h.get_by_label("Output window for Kick").click();
         h.run_steps(2);
         let fader = h.get_by_label("Kick output level").rect();
         // The volume readout sits just below the fader.
@@ -232,40 +218,35 @@ mod tests {
         h.run_steps(2);
     }
 
-    /// The I/O button toggles the floating Console fader without switching to the Mix window.
+    /// #1392: the fader button beside Kick's Output selector opens Kick's Output window, whose
+    /// controls edit Kick; it stays in the Edit window, and a second click closes the window.
     #[test]
     fn the_output_fader_button_opens_the_tracks_output_window() {
         let _palette = crate::theme::lock_test_palette();
         let (mut h, kick) = edit_window_with_io();
-        h.get_by_label("Console fader for Kick").click();
+        assert!(h.query_by_label("Kick output level").is_none(), "no Output window before the click");
+        h.get_by_label("Output window for Kick").click();
         h.run_steps(2);
-        assert_eq!(h.state().ui.edit_fader_track, Some(kick));
+        assert_eq!(h.state().ui.output_window, Some(kick));
         assert_eq!(h.state().ui.window, MainWindow::Edit, "the Mix window did not take over");
-        h.get_by_label("Console fader for Kick").click();
-        h.run_steps(2);
-        assert_eq!(h.state().ui.edit_fader_track, None, "a second click closes it");
-    }
 
-    #[test]
-    fn floating_console_fader_closes_with_its_track_session_and_window_commands() {
-        let _palette = crate::theme::lock_test_palette();
-        let (mut h, kick) = edit_window_with_io();
-        h.get_by_label("Console fader for Kick").click();
+        let before = kick_mixer(&h, kick);
+        let fader = h.get_by_label("Kick output level").rect();
+        drag(&mut h, fader.center(), -40.0);
+        let after = kick_mixer(&h, kick);
+        assert!(after.volume_db > before.volume_db + 0.5, "dragging the fader up raised Kick: {} -> {}", before.volume_db, after.volume_db);
+
+        h.get_by_label("Kick output mute").click();
         h.run_steps(2);
-        h.key_press(egui::Key::Escape);
+        assert_eq!(kick_mixer(&h, kick).mute, !before.mute, "Mute toggles Kick");
+        h.get_by_label("Kick output solo").click();
         h.run_steps(2);
-        assert_eq!(h.state().ui.edit_fader_track, None, "Escape closes the fader");
-        for command in ["window.close", "window.hide_floating", "session.new"] {
-            h.state_mut().ui.edit_fader_track = Some(kick);
-            h.state_mut().run(command, json!({})).unwrap();
-            h.run_steps(2);
-            assert_eq!(h.state().ui.edit_fader_track, None, "{command} closes the fader");
-        }
-        let id = h.state_mut().engine.session_mut().add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Temporary"));
-        h.state_mut().ui.edit_fader_track = Some(id);
-        h.state_mut().run("track.delete", json!({"tracks": [id.0]})).unwrap();
+        assert_eq!(kick_mixer(&h, kick).solo, !before.solo, "Solo toggles Kick");
+
+        h.get_by_label("Output window for Kick").click();
         h.run_steps(2);
-        assert_eq!(h.state().ui.edit_fader_track, None, "deleting the track closes the fader");
+        assert_eq!(h.state().ui.output_window, None, "a second click closes it");
+        assert!(h.query_by_label("Kick output level").is_none());
     }
 
     /// Escape closes the Output window, and so does deleting its track.
@@ -273,14 +254,14 @@ mod tests {
     fn escape_or_deleting_the_track_closes_the_output_window() {
         let _palette = crate::theme::lock_test_palette();
         let (mut h, kick) = edit_window_with_io();
-        h.state_mut().ui.output_window = Some(kick);
+        h.get_by_label("Output window for Kick").click();
         h.run_steps(2);
         assert_eq!(h.state().ui.output_window, Some(kick));
         h.key_press(egui::Key::Escape);
         h.run_steps(2);
         assert_eq!(h.state().ui.output_window, None, "Escape closes it");
 
-        h.state_mut().ui.output_window = Some(kick);
+        h.get_by_label("Output window for Kick").click();
         h.run_steps(2);
         h.state_mut().run("track.delete", json!({"tracks": [kick.0]})).unwrap();
         h.run_steps(2);
@@ -345,7 +326,7 @@ mod tests {
         let _palette = crate::theme::lock_test_palette();
         let (mut h, kick) = edit_window_with_io();
         for command in ["window.close", "window.hide_floating"] {
-            h.state_mut().ui.output_window = Some(kick);
+            h.get_by_label("Output window for Kick").click();
             h.run_steps(2);
             assert_eq!(h.state().ui.output_window, Some(kick), "{command}");
             h.state_mut().run(command, json!({})).unwrap();

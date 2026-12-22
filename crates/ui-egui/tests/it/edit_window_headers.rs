@@ -1,8 +1,8 @@
-use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
+use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
-use soundcraft_model::{AutoParam, Track, TrackId};
+use soundcraft_model::{AutoParam, Insert, Route, Track, TrackId};
 use soundcraft_ui_egui::edit_window::HEADER_W;
 use soundcraft_ui_egui::{Gesture, MainWindow, Services, SoundApp};
 
@@ -48,7 +48,11 @@ fn bypassed(h: &Harness<'_, SoundApp>, slot: usize) -> bool {
 }
 
 fn harness(track: &str, height: &str, view: &str) -> (Harness<'static, SoundApp>, TrackId, [f32; 4]) {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    header_harness(app, track, height, view)
+}
+
+fn header_harness(mut app: SoundApp, track: &str, height: &str, view: &str) -> (Harness<'static, SoundApp>, TrackId, [f32; 4]) {
     app.run(view, json!({})).unwrap();
     app.run("track.height", json!({"tracks": [track], "height": height})).unwrap();
     let id = app.engine.session().track_by_name(track).unwrap().id;
@@ -86,7 +90,7 @@ fn header_keys_freeze_silence_and_show_automation() {
 
     // The fader button beside the Output selector opens Kick's Output window (#1392).
     click(&mut h, at(HEADER_W + 81.5, 29.5));
-    assert_eq!(h.state().ui.edit_fader_track, Some(kick_id));
+    assert_eq!(h.state().ui.output_window, Some(kick_id));
     assert_eq!(h.state().ui.window, MainWindow::Edit);
 }
 
@@ -110,8 +114,15 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     click(&mut h, remove);
     assert_eq!(insert(&h, 1), None);
 
-    let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    // A click on an empty slot opens the slot panel for it; the quick menu is on right-click.
     click(&mut h, slot(2));
+    assert!(h.state().ui.show_plugin_slot);
+    assert_eq!(h.state().plugin_slot.slot, Some((kick, 2)));
+    h.state_mut().ui.show_plugin_slot = false;
+    step(&mut h);
+
+    let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    press(&mut h, slot(2), PointerButton::Secondary, Modifiers::NONE);
     let category = h.get_by_label(&format!("{:?}", plugin.category)).rect().center();
     h.state_mut().synthetic.push(Event::PointerMoved(category));
     for _ in 0..10 {
@@ -122,7 +133,7 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     assert_eq!(insert(&h, 2).as_deref(), Some(plugin.id));
 }
 
-/// Short tracks draw insert slots as squares that still open, bypass and open the add-plugin menu.
+/// Short tracks draw insert slots as squares that still open, bypass, open the slot panel and the quick menu.
 #[test]
 fn short_tracks_show_insert_slots_as_squares() {
     let (mut h, kick, row) = harness("Kick", "small", "view.edit_inserts_ae");
@@ -135,8 +146,91 @@ fn short_tracks_show_insert_slots_as_squares() {
     assert!(bypassed(&h, 0));
 
     click(&mut h, square(4));
+    assert_eq!(h.state().plugin_slot.slot, Some((kick, 4)), "a click opens the slot panel for the square");
+    h.state_mut().ui.show_plugin_slot = false;
+    step(&mut h);
+    press(&mut h, square(4), PointerButton::Secondary, Modifiers::NONE);
     let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     assert!(h.query_by_label(&format!("{:?}", plugin.category)).is_some());
+}
+
+/// A plugin's parameter submenu in the track view selector is a bounded scroll list, so a
+/// parameter near the end of a long table stays reachable (the #1703 review's window-height case).
+#[test]
+fn a_long_param_submenu_scrolls_to_its_last_item() {
+    let size = vec2(1600.0, 420.0);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("view.edit_inserts_ae", json!({})).unwrap();
+    app.run("track.height", json!({"tracks": ["Kick"], "height": "medium"})).unwrap();
+    let id = app.engine.session().track_by_name("Kick").unwrap().id;
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id.0).map(|(_, r)| *r).unwrap();
+    let last = soundcraft_dsp::plugin_info("eq_7band").unwrap().params.last().unwrap().name;
+
+    click(&mut h, pos2(row[0] + 69.5, row[1] + 47.5));
+    let item = h.get_by_label("EQ 7-Band").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(item));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let bottom = |h: &Harness<'_, SoundApp>| h.query_by_label_contains(last).map(|n| n.rect().bottom());
+    assert!(bottom(&h).is_none_or(|b| b > size.y), "`{last}` starts out of view: {bottom:?}", bottom = bottom(&h));
+
+    // Scroll inside the submenu, whose first row is the pointer's hover target.
+    let over = h.get_by_label("Input").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(over));
+    step(&mut h);
+    for _ in 0..40 {
+        h.state_mut().synthetic.push(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -3.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        step(&mut h);
+    }
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(bottom(&h).is_some_and(|b| b <= size.y), "scrolling the submenu brings `{last}` into view");
+
+    let at = h.get_by_label(last).rect().center();
+    click(&mut h, at);
+    assert_eq!(kick(&h).view, format!("plugin:a:{}", soundcraft_dsp::plugin_info("eq_7band").unwrap().params.last().unwrap().id));
+}
+
+#[test]
+fn hosted_param_menu_lists_only_automatable_params() {
+    crate::track_preset_state::install_clap_fixture();
+    let (mut h, kick_id, row) = harness("Kick", "medium", "view.edit_inserts_ae");
+    h.state_mut().engine.session_mut().track_mut(kick_id).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+
+    click(&mut h, pos2(row[0] + 69.5, row[1] + 47.5));
+    let item = h.get_by_label("Fixture Gain").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(item));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    assert!(h.query_by_label("Gain").is_some());
+    assert!(h.query_by_label("Mode").is_none());
+
+    let gain = h.get_by_label("Gain").rect().center();
+    click(&mut h, gain);
+    assert_eq!(kick(&h).view, "plugin:a:7");
 }
 
 #[test]
@@ -171,19 +265,209 @@ fn the_io_columns_route_menus_stay_open_while_searching() {
 }
 
 #[test]
-fn only_a_sends_fader_icon_opens_its_level() {
+fn small_edit_io_keeps_routes_and_readouts_usable() {
+    for height in ["small", "medium"] {
+        let (mut h, id, row) = harness("Kick", height, "view.edit_io");
+        h.state_mut().run("track.input", json!({"track": id.0, "input": "In 2"})).unwrap();
+        h.state_mut().run("mix.pan", json!({"track": id.0, "pan": 0.5})).unwrap();
+        for _ in 0..4 {
+            step(&mut h);
+        }
+
+        let input = h.get_by_label("Input for Kick").rect();
+        let output = h.get_by_label("Output for Kick").rect();
+        let window = h.get_by_label("Output window for Kick").rect();
+        let volume = h.get_by_label("Kick volume -3.0").rect();
+        let pan = h.get_by_label("Kick pan 50>").rect();
+        let track_row = Rect::from_min_max(pos2(row[0], row[1]), pos2(row[2], row[3]));
+        assert!([input, output, window, volume, pan].iter().all(|rect| track_row.contains_rect(*rect)));
+        if height == "small" {
+            assert_eq!(input.y_range(), output.y_range());
+            assert!(input.max.x < output.min.x);
+        } else {
+            assert_eq!(input.min.x, output.min.x);
+            assert!(input.max.y < output.min.y);
+        }
+        assert_eq!(output.y_range(), window.y_range());
+        assert!(output.max.x <= window.min.x && output.max.y < volume.min.y && volume.max.y < pan.min.y);
+
+        for readout in [volume, pan] {
+            click(&mut h, readout.center());
+            assert!(egui::Popup::is_any_open(&h.ctx), "the {height} readout did not open");
+            click(&mut h, pos2(800.0, 990.0));
+            assert!(!egui::Popup::is_any_open(&h.ctx));
+        }
+
+        assert_ne!(kick(&h).mixer.input, Route::None);
+        assert_ne!(kick(&h).mixer.output, Route::None);
+        click(&mut h, input.center());
+        let unset_input = h.get_by_label("no input").rect().center();
+        assert!(h.query_by_label("no output").is_none());
+        click(&mut h, unset_input);
+        assert_eq!(kick(&h).mixer.input, Route::None);
+
+        click(&mut h, output.center());
+        let unset_output = h.get_by_label("no output").rect().center();
+        assert!(h.query_by_label("no input").is_none());
+        click(&mut h, unset_output);
+        assert_eq!(kick(&h).mixer.output, Route::None);
+        assert_eq!(h.state().ui.output_window, None);
+
+        press(&mut h, volume.center(), PointerButton::Primary, ALT);
+        press(&mut h, pan.center(), PointerButton::Primary, ALT);
+        assert_eq!(kick(&h).mixer.volume_db, 0.0);
+        assert_eq!(kick(&h).mixer.pan, [0.0]);
+
+        click(&mut h, window.center());
+        assert_eq!(h.state().ui.output_window, Some(id));
+        assert_eq!(h.state().ui.window, MainWindow::Edit);
+        assert!(h.query_by_label("Kick output level").is_some());
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Button, "no output").is_none());
+    }
+}
+
+#[test]
+fn fractional_scroll_keeps_the_small_track_readouts() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Lead-in"})).unwrap();
+    app.run("track.new", json!({"name": "Witness"})).unwrap();
+    app.run("track.new", json!({"name": "Filler", "count": 24})).unwrap();
+    let (mut h, id, _) = header_harness(app, "Witness", "small", "view.edit_io");
+    let row_rect = |h: &Harness<'_, SoundApp>| {
+        let [x0, y0, x1, y1] = h.state().edit_layout.rows.iter().find(|(track, _)| *track == id.0).unwrap().1;
+        Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
+    };
+    let top = h.state().edit_layout.timeline[1];
+    let nominal = h.state().engine.session().track(id).unwrap().height.points();
+    // Across a power of two, the bottom edge has fewer representable positions than the top.
+    let boundary = (top + 32.0).log2().ceil().exp2();
+    let target = boundary - 16.0;
+    h.state_mut().run("track.height", json!({"tracks": ["Lead-in"], "height": (target - top + 8.0).round()})).unwrap();
+    step(&mut h);
+    let at_zero = row_rect(&h).top();
+    let row = (1..=8)
+        .find_map(|ulp| {
+            let y = f32::from_bits(target.to_bits() + ulp);
+            h.state_mut().edit_layout.scroll_y = at_zero - y;
+            step(&mut h);
+            let row = row_rect(&h);
+            (row.height() < nominal).then_some(row)
+        })
+        .expect("fractional scrolling should produce an actual row slightly shorter than its configured height");
+    let layout = &h.state().edit_layout;
+    assert!(layout.scroll_y > 0.0 && layout.scroll_y.fract() != 0.0);
+    assert!(row.top() > top && row.bottom() < layout.timeline[3] && nominal - row.height() < 0.01);
+
+    let input = h.get_by_label("Input for Witness").rect();
+    let output = h.get_by_label("Output for Witness").rect();
+    let window = h.get_by_label("Output window for Witness").rect();
+    let volume = h.get_by_label_contains("Witness volume").rect();
+    let pan = h.get_by_label_contains("Witness pan").rect();
+    assert!([input, output, window, volume, pan].iter().all(|r| row.contains_rect(*r)));
+    assert_eq!(input.y_range(), output.y_range());
+    assert_eq!(output.y_range(), window.y_range());
+    assert!(input.max.x < output.min.x && output.max.x <= window.min.x);
+    assert!(output.max.y < volume.min.y && volume.max.y < pan.min.y);
+}
+
+#[test]
+fn small_edit_io_paints_default_route_names_in_full() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let cases = [("Stereo", "audio", "In 1-2"), ("Return", "aux", "no input"), ("Keys", "midi", "All MIDI")];
+    for (name, kind, _) in cases {
+        app.run("track.new", json!({"name": name, "kind": kind, "format": "stereo"})).unwrap();
+        app.run("track.height", json!({"tracks": [name], "height": "small"})).unwrap();
+    }
+    let (mut h, id, _) = header_harness(app, "Stereo", "small", "view.edit_io");
+    let main = h.state().engine.session().outputs.first().map_or("Out 1-2", |output| output.name.as_str());
+    for (name, _, input) in cases {
+        for (direction, expected) in [("Input", input), ("Output", main)] {
+            let selector_label = format!("{direction} for {name}");
+            let selector = h.get_by_label(&selector_label);
+            assert!(selector.value().is_some_and(|value| value == expected));
+            let target = selector.rect();
+            let (label, clip) = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(label) if label.galley.text() == expected && target.contains(label.visual_bounding_rect().center()) => {
+                        Some((label, shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing painted {direction} for {name}: {expected}"));
+            assert!(!label.galley.elided && clip.contains_rect(label.visual_bounding_rect()), "{name} {direction} is clipped: {expected}");
+        }
+    }
+
+    // Longer routes can be elided in the split row, but both common names remain available to
+    // assistive technology and on hover without taking the separate Output window button.
+    h.state_mut().engine.session_mut().add_bus("Drum Bus", soundcraft_model::ChannelFormat::Stereo);
+    for route in ["no output", "Drum Bus"] {
+        h.state_mut().run("track.output", json!({"track": id.0, "output": route})).unwrap();
+        h.hover_at(pos2(800.0, 990.0));
+        step(&mut h);
+        let selector = h.get_by_label("Output for Stereo");
+        assert!(selector.value().is_some_and(|value| value == route));
+        let target = selector.rect();
+        h.hover_at(target.center());
+        for _ in 0..8 {
+            step(&mut h);
+        }
+        assert!(
+            h.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(label)
+                if label.galley.job.text == route && !label.galley.elided
+                    && !target.contains(label.visual_bounding_rect().center()))
+            }),
+            "no complete tooltip for {route}"
+        );
+    }
+}
+
+#[test]
+fn edit_io_preserves_small_master_and_mini_audio_controls() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"kind": "master", "name": "Main"})).unwrap();
+    let (mut h, master, _) = header_harness(app, "Main", "small", "view.edit_io");
+    assert!(h.query_by_label("Input for Main").is_none());
+    let output = h.get_by_label("Output for Main").rect();
+    let window = h.get_by_label("Output window for Main").rect();
+    let volume = h.get_by_label_contains("Main volume").rect();
+    assert!(output.max.x <= window.min.x && output.max.y < volume.min.y);
+    click(&mut h, window.center());
+    assert_eq!(h.state().ui.output_window, Some(master));
+
+    let (h, _, _) = harness("Kick", "mini", "view.edit_io");
+    assert!(h.query_by_label("Input for Kick").is_some());
+    assert!(h.query_by_label("Output for Kick").is_none());
+    assert!(h.query_by_label("Output window for Kick").is_none());
+    assert!(h.query_by_label_contains("Kick volume").is_none());
+    assert!(h.query_by_label_contains("Kick pan").is_none());
+}
+
+/// #2017: a send's letter picks its destination; its name, like its fader icon, opens its level.
+#[test]
+fn a_sends_letter_picks_its_destination_and_its_name_opens_its_level() {
     let (mut h, snare, row) = harness("Snare", "medium", "view.edit_sends_ae");
     let send_a = |x: f32| pos2(row[0] + HEADER_W + x, row[1] + 8.5);
 
-    // The right of the name, where the level used to start, picks the destination.
-    click(&mut h, send_a(50.0));
+    // The letter, at the slot's left, picks the destination.
+    let slot = h.get_by_label("a, Send A for Snare").rect();
+    click(&mut h, pos2(slot.min.x + 4.0, slot.center().y));
     assert!(h.query_by_label("DESTINATION").is_some());
     assert_eq!(h.state().ui.send_window, None);
     click(&mut h, pos2(800.0, 990.0));
 
-    click(&mut h, send_a(65.5));
+    // The right of the name opens the level.
+    click(&mut h, send_a(50.0));
     assert_eq!(h.state().ui.send_window, Some((snare, 0)));
     assert!(h.query_by_label("DESTINATION").is_none());
+
+    // So does the fader icon; a second click closes the window.
+    click(&mut h, send_a(65.5));
+    assert_eq!(h.state().ui.send_window, None);
 }
 
 /// The I/O column's "vol" and "pan" rows, for a track whose row is `row`.
@@ -201,6 +485,15 @@ fn undo_steps(h: &Harness<'_, SoundApp>) -> usize {
 
 fn track(h: &Harness<'_, SoundApp>, name: &str) -> Track {
     h.state().engine.session().track_by_name(name).cloned().unwrap()
+}
+
+/// The open popup (the only foreground layer while one is open).
+fn popup_rect(h: &Harness<'_, SoundApp>) -> Rect {
+    let rects: Vec<Rect> = h.ctx.memory(|m| {
+        m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Foreground).filter_map(|l| m.area_rect(l.id)).collect()
+    });
+    assert_eq!(rects.len(), 1, "expected exactly one popup, found {}", rects.len());
+    rects[0]
 }
 
 /// Press at `from`, drag to `to` in four moves and release. `during` runs after each move, button down.
@@ -257,6 +550,138 @@ fn alt_click_on_a_stereo_tracks_pan_resets_both_panners_in_one_step() {
 }
 
 #[test]
+fn clicking_the_volume_readout_opens_a_fader_whose_drag_is_one_undo_step() {
+    let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let before = undo_steps(&h);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+
+    // The readout is a button named after its track and its value.
+    let readout = h.get_by_label("Kick volume -3.0").rect().center();
+    click(&mut h, readout);
+    assert!(egui::Popup::is_any_open(&h.ctx), "the click didn't open the fader");
+    assert_eq!(kick(&h).mixer.volume_db, db, "opening the fader changed the volume");
+
+    // The popup floats over the timeline: a drag in it must not also select or move anything there.
+    let edit = h.state().engine.session().edit.clone();
+    // The fader fills the bottom of the popup and moves by drag distance, so any point on it will do.
+    let popup = popup_rect(&h);
+    let from = pos2(popup.center().x, popup.max.y - 50.0);
+    let mut gestures = 0;
+    drag(&mut h, from, from - vec2(0.0, 60.0), |h| {
+        assert!(matches!(h.state().gesture, Some(Gesture::Fader { track, .. }) if track == id), "the drag isn't a Fader gesture");
+        gestures += 1;
+    });
+    assert_eq!(gestures, 4);
+    assert!(kick(&h).mixer.volume_db > db, "dragging up didn't raise the volume");
+    assert_eq!(undo_steps(&h), before + 1, "a whole drag is one undo step");
+    let after = h.state().engine.session().edit.clone();
+    assert!(after.selection == edit.selection && after.selected_tracks == edit.selected_tracks, "the drag leaked through to the timeline");
+    assert!(h.state().gesture.is_none(), "the gesture outlived the drag");
+    assert!(egui::Popup::is_any_open(&h.ctx), "releasing the fader closed it");
+
+    h.state_mut().engine.undo();
+    assert_eq!(kick(&h).mixer.volume_db, db, "one undo should restore the volume from before the drag");
+
+    click(&mut h, pos2(800.0, 990.0));
+    assert!(!egui::Popup::is_any_open(&h.ctx), "a click outside left the fader open");
+}
+
+#[test]
+fn the_popup_fader_writes_touch_automation() {
+    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
+    h.state_mut().run("mix.automation_mode", json!({"track": id.0, "mode": "touch"})).unwrap();
+    click(&mut h, vol_at(row));
+    let popup = popup_rect(&h);
+    let from = pos2(popup.center().x, popup.max.y - 50.0);
+
+    h.state_mut().engine.transport.playing = true;
+    drag(&mut h, from, from - vec2(0.0, 60.0), |h| {
+        // Touch writes at the playhead, which has to keep moving for a new point to be due.
+        h.state_mut().engine.transport.position += 4800;
+    });
+    h.state_mut().engine.transport.playing = false;
+    step(&mut h);
+
+    let points = kick(&h).lane(&AutoParam::Volume).map_or(0, |lane| lane.points.len());
+    assert!(points > 0, "dragging the popup fader in Touch mode wrote no automation");
+}
+
+#[test]
+fn clicking_the_pan_readout_opens_one_slider_on_mono_and_two_on_stereo() {
+    for (name, panners) in [("Kick", 1), ("Pad", 2)] {
+        let (mut h, _, row) = harness(name, "medium", "view.edit_io");
+        let before = undo_steps(&h);
+        click(&mut h, pan_at(row));
+        assert!(egui::Popup::is_any_open(&h.ctx), "{name}: the click didn't open the sliders");
+        let sliders: Vec<_> = h.query_all_by_role(egui::accesskit::Role::Slider).collect();
+        assert_eq!(sliders.len(), panners, "{name}: wrong number of pan sliders");
+        assert_eq!(undo_steps(&h), before, "{name}: opening the sliders changed the session");
+
+        // Drag the last panner's slider (R on stereo) by 30 points: a slider follows the pointer.
+        let slider = sliders.last().unwrap().rect();
+        let (from, to) = (slider.center(), slider.center() + vec2(30.0, 0.0));
+        let index = panners - 1;
+        let pan = track(&h, name).mixer.pan.clone();
+        drag(&mut h, from, to, |_| {});
+        let moved = track(&h, name).mixer.pan;
+        assert_eq!(moved.len(), panners);
+        assert!(moved[index] != pan[index], "{name}: the slider didn't move the panner: {pan:?} -> {moved:?}");
+        assert_eq!(moved[..index], pan[..index], "{name}: moving R touched L");
+        assert_eq!(undo_steps(&h), before + 1, "{name}: a slider drag is one undo step");
+    }
+}
+
+#[test]
+fn a_value_typed_in_the_fader_popup_sets_the_volume() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    click(&mut h, vol_at(row));
+    let popup = popup_rect(&h);
+    click(&mut h, pos2(popup.center().x, popup.min.y + 14.0));
+    let key = |key, modifiers| {
+        [
+            Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+            Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+        ]
+    };
+    h.state_mut().synthetic.extend(key(egui::Key::A, CMD));
+    h.state_mut().synthetic.push(Event::Text("-12".into()));
+    h.state_mut().synthetic.extend(key(egui::Key::Enter, Modifiers::NONE));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    assert_eq!(kick(&h).mixer.volume_db, -12.0);
+}
+
+#[test]
+fn opening_the_pan_popup_leaves_a_pan_off_the_percent_grid_alone() {
+    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
+    h.state_mut().run("mix.pan", json!({"track": id.0, "pan": 0.3337})).unwrap();
+    let before = undo_steps(&h);
+    click(&mut h, pan_at(row));
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert_eq!(kick(&h).mixer.pan, [0.3337], "opening the sliders rewrote the pan");
+    assert_eq!(undo_steps(&h), before, "opening the sliders left an undo step");
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Pan").is_some(), "the lone pan slider has no name");
+}
+
+#[test]
+fn a_track_on_a_surround_output_keeps_a_text_only_pan() {
+    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
+    h.state_mut().run("setup.main_format", json!({"format": "5.1"})).unwrap();
+    h.state_mut().run("mix.pan", json!({"track": id.0, "pan": 0.5})).unwrap();
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    let before = undo_steps(&h);
+    click(&mut h, pan_at(row));
+    assert!(!egui::Popup::is_any_open(&h.ctx), "the Mix window pans this track with a surround panner, not these sliders");
+    press(&mut h, pan_at(row), PointerButton::Primary, ALT);
+    assert_eq!(kick(&h).mixer.pan, [0.5]);
+    assert_eq!(undo_steps(&h), before);
+}
+
+#[test]
 fn dragging_the_volume_readout_shows_a_temporary_fader_and_is_one_undo_step() {
     let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
     let db = kick(&h).mixer.volume_db;
@@ -305,80 +730,5 @@ fn the_temporary_fader_writes_touch_automation() {
     step(&mut h);
 
     let points = kick(&h).lane(&AutoParam::Volume).map_or(0, |lane| lane.points.len());
-    assert!(points > 0, "dragging the popup fader in Touch mode wrote no automation");
-}
-
-#[test]
-fn clicking_the_pan_readout_opens_one_slider_on_mono_and_two_on_stereo() {
-    for (name, panners) in [("Kick", 1), ("Pad", 2)] {
-        let (mut h, _, row) = harness(name, "medium", "view.edit_io");
-        let before = undo_steps(&h);
-        click(&mut h, pan_at(row));
-        assert!(egui::Popup::is_any_open(&h.ctx), "{name}: the click didn't open the sliders");
-        let sliders: Vec<_> = h.query_all_by_role(egui::accesskit::Role::Slider).collect();
-        assert_eq!(sliders.len(), panners, "{name}: wrong number of pan sliders");
-        assert_eq!(undo_steps(&h), before, "{name}: opening the sliders changed the session");
-
-        // Drag the last panner's slider (R on stereo) by 30 points: a slider follows the pointer.
-        let slider = sliders.last().unwrap().rect();
-        let (from, to) = (slider.center(), slider.center() + vec2(30.0, 0.0));
-        let index = panners - 1;
-        let pan = track(&h, name).mixer.pan.clone();
-        drag(&mut h, from, to, |_| {});
-        let moved = track(&h, name).mixer.pan;
-        assert_eq!(moved.len(), panners);
-        assert!(moved[index] != pan[index], "{name}: the slider didn't move the panner: {pan:?} -> {moved:?}");
-        assert_eq!(moved[..index], pan[..index], "{name}: moving R touched L");
-        assert_eq!(undo_steps(&h), before + 1, "{name}: a slider drag is one undo step");
-    }
-}
-
-#[test]
-fn a_value_typed_in_the_floating_fader_sets_the_volume() {
-    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
-    click(&mut h, pos2(row[0] + HEADER_W + 81.5, row[1] + 29.5));
-    let fader = h.get_by_label("Kick level").rect();
-    let readout = pos2(fader.center().x, fader.bottom() + 10.0);
-    click(&mut h, readout);
-    let key = |key, modifiers| {
-        [
-            Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
-            Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
-        ]
-    };
-    h.state_mut().synthetic.extend(key(egui::Key::A, CMD));
-    h.state_mut().synthetic.push(Event::Text("-12".into()));
-    h.state_mut().synthetic.extend(key(egui::Key::Enter, Modifiers::NONE));
-    for _ in 0..10 {
-        step(&mut h);
-    }
-    assert_eq!(kick(&h).mixer.volume_db, -12.0);
-}
-
-#[test]
-fn opening_the_pan_popup_leaves_a_pan_off_the_percent_grid_alone() {
-    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
-    h.state_mut().run("mix.pan", json!({"track": id.0, "pan": 0.3337})).unwrap();
-    let before = undo_steps(&h);
-    click(&mut h, pan_at(row));
-    assert!(egui::Popup::is_any_open(&h.ctx));
-    assert_eq!(kick(&h).mixer.pan, [0.3337], "opening the sliders rewrote the pan");
-    assert_eq!(undo_steps(&h), before, "opening the sliders left an undo step");
-    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Pan").is_some(), "the lone pan slider has no name");
-}
-
-#[test]
-fn a_track_on_a_surround_output_keeps_a_text_only_pan() {
-    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
-    h.state_mut().run("setup.main_format", json!({"format": "5.1"})).unwrap();
-    h.state_mut().run("mix.pan", json!({"track": id.0, "pan": 0.5})).unwrap();
-    for _ in 0..4 {
-        step(&mut h);
-    }
-    let before = undo_steps(&h);
-    click(&mut h, pan_at(row));
-    assert!(!egui::Popup::is_any_open(&h.ctx), "the Mix window pans this track with a surround panner, not these sliders");
-    press(&mut h, pan_at(row), PointerButton::Primary, ALT);
-    assert_eq!(kick(&h).mixer.pan, [0.5]);
-    assert_eq!(undo_steps(&h), before);
+    assert!(points > 0, "dragging the temporary fader in Touch mode wrote no automation");
 }
