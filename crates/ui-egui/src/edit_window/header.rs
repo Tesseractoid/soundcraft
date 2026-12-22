@@ -1044,38 +1044,72 @@ struct TemporaryFaderDrag {
     start_db: f32,
     db: f32,
     pointer: egui::Pos2,
+    last_y: f32,
+    moved: bool,
 }
 
 /// A press-and-hold fader: it catches the value now shown by automation, so a user can take over
 /// a ride without the cap jumping to a stale manual level. The solid overlay vanishes on release.
 fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &Track, enabled: bool) {
-    let state_id = response.id.with("temporary_io_fader_drag");
-    if !enabled || !response.is_pointer_button_down_on() || !response.ctx.input(|i| i.pointer.primary_down()) {
+    let state_id = response.id.with(("temporary_io_fader_drag", app.doc_epoch));
+    let previous = response.ctx.data(|d| d.get_temp::<TemporaryFaderDrag>(state_id));
+    if previous.is_none() && !response.is_pointer_button_down_on() {
+        return;
+    }
+    // The pointer may already be somewhere else by the time this frame is drawn.
+    // Finish at the release event itself. Losing focus must never count as a move.
+    let (held, release, cancel, fine, pointer) = response.ctx.input(|i| {
+        let mut release = None;
+        let mut cancel = !i.focused;
+        for event in &i.events {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                    release = Some(*pos);
+                    break;
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                    cancel = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (i.pointer.primary_down(), release, cancel, i.modifiers.command || i.modifiers.ctrl, i.pointer.press_origin())
+    });
+    if !held || cancel || !enabled || release.is_some() {
         response.ctx.data_mut(|d| d.remove::<TemporaryFaderDrag>(state_id));
+    }
+    if cancel || !enabled || (!held && release.is_none()) {
         return;
     }
     let id = track.id;
-    let (pointer, delta, fine) = response
-        .ctx
-        .input(|i| (i.pointer.press_origin().unwrap_or(response.rect.center()), i.pointer.delta().y, i.modifiers.command || i.modifiers.ctrl));
-    let previous = response.ctx.data(|d| d.get_temp::<TemporaryFaderDrag>(state_id));
-    let drag = previous.unwrap_or_else(|| {
-        let start_db = crate::mix_window::mixer_display_volume_db(app, track, id);
-        TemporaryFaderDrag { start_db, db: start_db, pointer }
-    });
-    let start_db = drag.start_db;
-    let dy = if previous.is_none() { response.interact_pointer_pos().unwrap_or(pointer).y - pointer.y } else { delta };
-    let dy = if !response.dragged() { 0.0 } else { dy };
-    let dy = dy * if fine { 0.1 } else { 1.0 };
-    let db = if dy == 0.0 {
-        drag.db
-    } else {
-        soundcraft_model::fader_pos_to_db((soundcraft_model::fader_db_to_pos(drag.db) - dy / 130.0).clamp(0.0, 1.0)).clamp(-144.0, 12.0)
+    let mut drag = match previous {
+        Some(drag) => drag,
+        None => {
+            let Some(pointer) = pointer.filter(|_| response.ctx.input(|i| i.pointer.primary_pressed())) else { return };
+            let start_db = crate::mix_window::mixer_display_volume_db(app, track, id);
+            TemporaryFaderDrag { start_db, db: start_db, pointer, last_y: pointer.y, moved: false }
+        }
     };
-    response.ctx.data_mut(|d| d.insert_temp(state_id, TemporaryFaderDrag { db, ..drag }));
-    if response.dragged_by(egui::PointerButton::Primary) {
-        crate::mix_window::move_track_fader(app, id, start_db, db);
+    let start_db = drag.start_db;
+    let y = release.or_else(|| response.interact_pointer_pos()).map_or(drag.last_y, |p| p.y);
+    drag.moved |= response.dragged_by(egui::PointerButton::Primary) || (release.is_some() && (y - drag.pointer.y).abs() > 4.0);
+    if drag.moved {
+        let dy = (y - drag.last_y) * if fine { 0.1 } else { 1.0 };
+        if dy != 0.0 {
+            drag.db =
+                soundcraft_model::fader_pos_to_db((soundcraft_model::fader_db_to_pos(drag.db) - dy / 130.0).clamp(0.0, 1.0)).clamp(-144.0, 12.0);
+            drag.last_y = y;
+        }
+        if release.is_none() || dy != 0.0 {
+            crate::mix_window::move_track_fader(app, id, start_db, drag.db);
+        }
     }
+    if release.is_some() {
+        return;
+    }
+    response.ctx.data_mut(|d| d.insert_temp(state_id, drag));
+    let db = drag.db;
     let y = drag.pointer.y - 20.0 - 130.0 * (1.0 - soundcraft_model::fader_db_to_pos(start_db));
     egui::Area::new(response.id.with("temporary_io_fader"))
         .order(egui::Order::Foreground)
