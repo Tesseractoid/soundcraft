@@ -855,7 +855,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.scope_id().with(("vol", id.0)),
             &format!("{} volume", track.name),
             &vol_text,
-            "Volume: drag to adjust, click for a fader, Alt-click for 0 dB",
+            "Volume: hold and drag to adjust, right-click or press Enter for numeric entry, Alt-click for 0 dB",
         );
         let pan_resp = pannable.then(|| {
             readout_button(
@@ -884,7 +884,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, Color32::from_gray(35)));
         temporary_volume_drag(app, &vol, track, !alt);
-        readout_popup(&vol, !alt).show(|ui| volume_fader(app, ui, track));
+        let entry = vol.secondary_clicked() || (vol.clicked() && !vol.clicked_by(egui::PointerButton::Primary));
+        readout_popup(&vol, false).open_memory((entry && !alt).then_some(egui::SetOpenCommand::Toggle)).show(|ui| volume_fader(app, ui, track));
         if let Some(resp) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
         }
@@ -1054,7 +1055,7 @@ struct TemporaryFaderDrag {
 /// a ride without the cap jumping to a stale manual level. The solid overlay vanishes on release.
 fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &Track, enabled: bool) {
     let state_id = response.id.with("temporary_io_fader_drag");
-    if !enabled || !response.dragged() {
+    if !enabled || !response.is_pointer_button_down_on() || !response.ctx.input(|i| i.pointer.primary_down()) {
         response.ctx.data_mut(|d| d.remove::<TemporaryFaderDrag>(state_id));
         return;
     }
@@ -1069,6 +1070,7 @@ fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &
     });
     let start_db = drag.start_db;
     let dy = if previous.is_none() { response.interact_pointer_pos().unwrap_or(pointer).y - pointer.y } else { delta };
+    let dy = if !response.dragged() { 0.0 } else { dy };
     let dy = dy * if fine { 0.1 } else { 1.0 };
     let db = if dy == 0.0 {
         drag.db
@@ -1076,7 +1078,9 @@ fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &
         soundcraft_model::fader_pos_to_db((soundcraft_model::fader_db_to_pos(drag.db) - dy / 130.0).clamp(0.0, 1.0)).clamp(-144.0, 12.0)
     };
     response.ctx.data_mut(|d| d.insert_temp(state_id, TemporaryFaderDrag { db, ..drag }));
-    crate::mix_window::move_track_fader(app, id, start_db, db);
+    if response.dragged_by(egui::PointerButton::Primary) {
+        crate::mix_window::move_track_fader(app, id, start_db, db);
+    }
     let y = drag.pointer.y - 20.0 - 130.0 * (1.0 - soundcraft_model::fader_db_to_pos(start_db));
     egui::Area::new(response.id.with("temporary_io_fader"))
         .order(egui::Order::Foreground)

@@ -550,7 +550,7 @@ fn alt_click_on_a_stereo_tracks_pan_resets_both_panners_in_one_step() {
 }
 
 #[test]
-fn clicking_the_volume_readout_opens_a_fader_whose_drag_is_one_undo_step() {
+fn right_clicking_the_volume_readout_opens_a_fader_whose_drag_is_one_undo_step() {
     let (mut h, id, _) = harness("Kick", "medium", "view.edit_io");
     let db = kick(&h).mixer.volume_db;
     let before = undo_steps(&h);
@@ -558,7 +558,7 @@ fn clicking_the_volume_readout_opens_a_fader_whose_drag_is_one_undo_step() {
 
     // The readout is a button named after its track and its value.
     let readout = h.get_by_label("Kick volume -3.0").rect().center();
-    click(&mut h, readout);
+    press(&mut h, readout, PointerButton::Secondary, Modifiers::NONE);
     assert!(egui::Popup::is_any_open(&h.ctx), "the click didn't open the fader");
     assert_eq!(kick(&h).mixer.volume_db, db, "opening the fader changed the volume");
 
@@ -591,7 +591,7 @@ fn clicking_the_volume_readout_opens_a_fader_whose_drag_is_one_undo_step() {
 fn the_popup_fader_writes_touch_automation() {
     let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
     h.state_mut().run("mix.automation_mode", json!({"track": id.0, "mode": "touch"})).unwrap();
-    click(&mut h, vol_at(row));
+    press(&mut h, vol_at(row), PointerButton::Secondary, Modifiers::NONE);
     let popup = popup_rect(&h);
     let from = pos2(popup.center().x, popup.max.y - 50.0);
 
@@ -635,7 +635,7 @@ fn clicking_the_pan_readout_opens_one_slider_on_mono_and_two_on_stereo() {
 #[test]
 fn a_value_typed_in_the_fader_popup_sets_the_volume() {
     let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
-    click(&mut h, vol_at(row));
+    press(&mut h, vol_at(row), PointerButton::Secondary, Modifiers::NONE);
     let popup = popup_rect(&h);
     click(&mut h, pos2(popup.center().x, popup.min.y + 14.0));
     let key = |key, modifiers| {
@@ -731,4 +731,27 @@ fn the_temporary_fader_writes_touch_automation() {
 
     let points = kick(&h).lane(&AutoParam::Volume).map_or(0, |lane| lane.points.len());
     assert!(points > 0, "dragging the temporary fader in Touch mode wrote no automation");
+}
+
+#[test]
+fn holding_volume_shows_the_fader_before_motion_without_editing() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let pos = vol_at(row);
+    let db = kick(&h).mixer.volume_db;
+    let before = undo_steps(&h);
+    let foreground = |h: &Harness<'_, SoundApp>| {
+        h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Foreground).count())
+    };
+    let count = foreground(&h);
+    h.state_mut().synthetic.push(Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.state_mut().synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        for _ in 0..6 {
+            step(&mut h);
+        }
+        assert_eq!(foreground(&h) > count, pressed);
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert_eq!(kick(&h).mixer.volume_db, db);
+        assert_eq!(undo_steps(&h), before);
+    }
 }
