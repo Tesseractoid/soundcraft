@@ -1,0 +1,26 @@
+name: Apple silicon fader tests
+on:
+  push:
+    branches: [test/macos-faders-4482379]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked -p soundcraft-ui-egui --lib mix_window::tests
+      - run: cargo +stable test --locked -p soundcraft-ui-egui --test it edit_window_headers
+      - run: bash packaging/macos/package.sh --arch aarch64
+        env:
+          RUSTUP_TOOLCHAIN: stable
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: SoundCraft-faders-apple-silicon
+          path: dist/release/*.dmg
+          if-no-files-found: error
+          retention-days: 5
