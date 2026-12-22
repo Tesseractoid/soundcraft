@@ -755,3 +755,33 @@ fn holding_volume_shows_the_fader_before_motion_without_editing() {
         assert_eq!(undo_steps(&h), before);
     }
 }
+
+#[test]
+fn volume_drag_uses_release_position_and_ignores_cancelled_motion() {
+    for cancel in [false, true] {
+        let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+        let pos = vol_at(row);
+        let before = kick(&h).mixer.volume_db;
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.state_mut().synthetic.extend([Event::PointerMoved(pos), button(pos, true)]);
+        for _ in 0..4 {
+            step(&mut h);
+        }
+        if cancel {
+            h.state_mut().synthetic.push(Event::PointerGone);
+            step(&mut h);
+        }
+        let end = pos - vec2(0.0, 32.0);
+        h.state_mut().synthetic.extend([Event::PointerMoved(end), button(end, false), Event::PointerMoved(pos + vec2(0.0, 32.0))]);
+        for _ in 0..6 {
+            step(&mut h);
+        }
+        let after = kick(&h).mixer.volume_db;
+        if cancel {
+            assert_eq!(after, before);
+        } else {
+            assert!(after > before);
+        }
+        assert!(h.state().gesture.is_none());
+    }
+}
