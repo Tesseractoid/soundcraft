@@ -1064,21 +1064,13 @@ fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &
     // The pointer may already be somewhere else by the time this frame is drawn.
     // Finish at the release event itself. Losing focus must never count as a move.
     let (held, release, cancel, fine, pointer) = response.ctx.input(|i| {
-        let mut release = None;
-        let mut cancel = !i.focused;
-        for event in &i.events {
-            match event {
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
-                    release = Some(*pos);
-                    break;
-                }
-                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
-                    cancel = true;
-                    break;
-                }
-                _ => {}
-            }
-        }
+        let end = i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(Some(*pos)),
+            egui::Event::PointerGone | egui::Event::WindowFocused(false) => Some(None),
+            _ => None,
+        });
+        let cancel = !i.focused || matches!(end, Some(None));
+        let release = end.flatten();
         (i.pointer.primary_down(), release, cancel, i.modifiers.command || i.modifiers.ctrl, i.pointer.press_origin())
     });
     if !held || cancel || !enabled || release.is_some() {
@@ -1098,7 +1090,9 @@ fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &
     };
     let start_db = drag.start_db;
     let y = release.or_else(|| response.interact_pointer_pos()).map_or(drag.last_y, |p| p.y);
-    drag.moved |= response.dragged_by(egui::PointerButton::Primary) || (release.is_some() && (y - drag.pointer.y).abs() > 4.0);
+    // A long stationary press also becomes a drag in egui. Never write a level or
+    // start an undo step until the pointer actually moves vertically.
+    drag.moved |= (y - drag.pointer.y).abs() > 0.5 && (response.dragged_by(egui::PointerButton::Primary) || release.is_some());
     if drag.moved {
         let dy = (y - drag.last_y) * if fine { 0.1 } else { 1.0 };
         if dy != 0.0 {

@@ -752,7 +752,7 @@ fn holding_volume_shows_the_fader_before_motion_without_editing() {
         assert_eq!(foreground(&h) > count, pressed);
         assert!(!egui::Popup::is_any_open(&h.ctx));
         assert_eq!(kick(&h).mixer.volume_db, db);
-        assert_eq!(undo_steps(&h), before);
+        assert_eq!(undo_steps(&h), before, "pressed={pressed}, history={:?}", h.state().engine.undo_history());
     }
 }
 
