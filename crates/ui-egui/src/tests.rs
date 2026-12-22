@@ -1977,7 +1977,8 @@ fn latch_trim_rides_only_the_offset_until_stop() {
 #[test]
 fn touch_trim_glides_back_to_the_existing_offset() {
     let (mut app, kick, sec) = kick_ride("touch");
-    app.run("track.trim_automation_write", json!({"tracks": [kick.0], "start": sec, "end": 8 * sec, "db": -2.0})).unwrap();
+    // Seed the existing offset directly. This is a playback fixture, not a UI command.
+    app.engine.session_mut().track_mut(kick).unwrap().lane_mut(&crate::app::volume_trim_param()).write_range(sec, 8 * sec, -2.0, 0.0);
     app.set_volume_trim(kick, true);
     app.run("transport.locate", json!({"at": 2 * sec})).unwrap();
     app.run("transport.play", json!({})).unwrap();
