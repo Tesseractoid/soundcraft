@@ -206,6 +206,13 @@ impl SoundApp {
                     && v[result] == true
                 {
                     self.queue_restored_send_pre_fader(&before);
+                    // If history restores a different static volume (or removes the track),
+                    // the old stopped display hold no longer belongs to that value.
+                    let after = self.engine.session();
+                    self.stopped_volume_overrides.retain(|&track| match (before.track(track), after.track(track)) {
+                        (Some(old), Some(new)) => old.mixer.volume_db == new.mixer.volume_db,
+                        _ => false,
+                    });
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {

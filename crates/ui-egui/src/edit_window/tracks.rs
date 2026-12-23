@@ -6,7 +6,7 @@ use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
 use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
-    Align2, AutoParam, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
+    Align2, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
     pos2, regular, rgb, vec2,
 };
 

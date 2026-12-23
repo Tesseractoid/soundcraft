@@ -118,8 +118,11 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 if let Some(db) = crate::widgets::volume_fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &label, app.trim_lit(&track))
                     && (!trimming || ui.input(|i| i.pointer.primary_down()))
                 {
-                    let start = display_db;
-                    super::move_track_fader(app, id, start, db);
+                    if ui.input(|i| i.pointer.primary_down()) {
+                        super::move_track_fader(app, id, display_db, db);
+                    } else {
+                        super::commit_volume(app, id, db);
+                    }
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
