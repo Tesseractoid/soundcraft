@@ -1394,22 +1394,48 @@ fn trim_readout(ui: &mut Ui, r: Rect, db: f32) {
 }
 
 /// Sample the displayed level before grabbing the fader switches it to its stored value.
-pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
+pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) -> f32 {
+    let trimming = app.engine.session().track(id).is_some_and(|track| app.volume_trim_active(track));
     commit_volume(app, id, db);
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    // The group may have reached the travel limit before the grabbed fader did.
+    // The momentary Edit fader must continue from the actual committed position.
+    if trimming { db } else { app.engine.session().track(id).map_or(db, |track| mixer_display_volume_db(app, track, id)) }
 }
 
 /// Mix, Output and Edit controls use the same group movement and undo key. While stopped,
-/// keep the manual level on screen until the next playback lets Read take over again.
+/// keep the manual levels on screen until the next playback lets Read take over again.
 pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
     if app.adjust_volume_trim(id, db) {
         return;
     }
     let Some(track) = app.engine.session().track(id) else { return };
     let from = mixer_display_volume_db(app, track, id);
-    let params = json!({"track": id.0, "db": db, "group_from_db": from});
-    if app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok() && !app.is_playing() {
+    let mut params = json!({"track": id.0, "db": db, "group_from_db": from});
+    if !app.is_playing() {
+        let session = app.engine.session();
+        let mut origins = serde_json::Map::new();
+        for group in &session.groups {
+            if group.active && group.mix && group.members.contains(&id) && group.attributes.iter().any(|a| a == "volume") {
+                for &member in &group.members {
+                    if member != id
+                        && let Some(track) = session.track(member)
+                        && !app.volume_trim_active(track)
+                    {
+                        origins.insert(member.0.to_string(), json!(mixer_display_volume_db(app, track, member)));
+                    }
+                }
+            }
+        }
+        params["group_member_from_db"] = json!(origins);
+    }
+    if let Ok(result) = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0))
+        && !app.is_playing()
+    {
         app.stopped_volume_overrides.insert(id);
+        if let Some(members) = result["group_volumes"].as_array() {
+            app.stopped_volume_overrides.extend(members.iter().filter_map(|v| v["track"].as_u64().map(TrackId)));
+        }
     }
 }
 
@@ -1909,6 +1935,42 @@ mod tests {
             app.engine.undo();
             assert_eq!(levels(&app), [-3.0, -3.0]);
         }
+    }
+
+    #[test]
+    fn stopped_grouped_read_faders_keep_the_visible_balance_through_unity() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let session = app.engine.session_mut();
+        let lead = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+        let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+        for (id, db) in [(lead, -3.0), (other, -9.0)] {
+            let track = session.track_mut(id).unwrap();
+            track.mixer.volume_db = 0.0;
+            track.mixer.automation_mode = AutomationMode::Read;
+            track.lane_mut(&AutoParam::Volume).set_point(0, db);
+        }
+        app.run("track.group", json!({"tracks": [lead.0, other.0]})).unwrap();
+        let levels = |app: &crate::SoundApp| [lead, other].map(|id| mixer_display_volume_db(app, app.engine.session().track(id).unwrap(), id));
+        assert_eq!(levels(&app), [-3.0, -9.0]);
+        super::move_track_fader(&mut app, lead, -3.0, 0.0);
+        assert_eq!(levels(&app), [0.0, -6.0]);
+        app.gesture = None;
+        assert_eq!(levels(&app), [0.0, -6.0], "both stopped faders retain their moved values after release");
+        super::move_track_fader(&mut app, lead, 0.0, 3.0);
+        assert_eq!(levels(&app), [3.0, -3.0]);
+        // Grab the quieter member and overshoot. The temporary fader uses the returned
+        // actual position rather than its requested value for the next pointer delta.
+        app.gesture = None;
+        let actual = super::move_track_fader(&mut app, other, -3.0, 12.0);
+        assert_eq!(actual, 6.0);
+        assert_eq!(levels(&app), [12.0, 6.0]);
+        super::move_track_fader(&mut app, other, actual, 4.0);
+        assert_eq!(levels(&app), [10.0, 4.0]);
+        app.gesture = None;
+        app.engine.transport_requests.push(crate::TransportRequest::PlayFrom(0));
+        app.handle_transport(0.0);
+        assert!(app.is_playing());
+        assert_eq!(levels(&app), [-3.0, -9.0], "the original automation is intact and takes over on playback");
     }
 
     #[test]

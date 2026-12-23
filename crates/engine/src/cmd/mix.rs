@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Volume",
             [],
             None,
-            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target}",
+            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target, group_member_from_db?: {track id: displayed level}}",
             has_selection,
             volume
         ),
@@ -465,6 +465,57 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("mix.volume", "`db` or `delta_db` required"));
     }
     let from = group_origin(p, tracks.len(), abs.is_some())?;
+    // For a UI move the origin is the displayed fader, which can differ from its static
+    // value in Read. Stopped group members can likewise supply their displayed origins.
+    // Limit the *one common delta* before applying it: clipping members independently
+    // permanently destroys their balance when a fader reaches either end of its travel.
+    if let Some(from) = from {
+        let t = tracks[0];
+        let members = grouped_ids(e.session(), t, "volume");
+        let mut starts = Vec::new();
+        let displayed = p.get("group_member_from_db");
+        if displayed.is_some_and(|v| !v.is_object()) {
+            return Err(bad("mix.volume", "`group_member_from_db` must be an object"));
+        }
+        for id in members {
+            let Some(tr) = e.session().track(id) else { continue };
+            let origin = if id == t {
+                from
+            } else if let Some(value) = displayed.and_then(|v| v.get(id.0.to_string())) {
+                value.as_f64().filter(|v| (-144.0..=12.0).contains(v)).ok_or_else(|| bad("mix.volume", "group member origin must be in -144..12"))?
+                    as f32
+            } else {
+                tr.mixer.volume_db.clamp(-144.0, 12.0)
+            };
+            starts.push((id, origin));
+        }
+        let requested = abs.unwrap_or(f64::from(from)) as f32;
+        let requested = if requested.is_finite() { requested } else { from };
+        let delta = requested - from;
+        let low = starts.iter().map(|(_, db)| -144.0 - db).fold(-156.0f32, f32::max);
+        let high = starts.iter().map(|(_, db)| 12.0 - db).fold(156.0f32, f32::min);
+        let applied = delta.clamp(low, high);
+        let mut group_volumes = Vec::new();
+        for (id, origin) in starts {
+            if id != t && applied == 0.0 {
+                continue;
+            }
+            let db = (origin + applied).clamp(-144.0, 12.0);
+            if let Some(tr) = e.session_mut().track_mut(id) {
+                tr.mixer.volume_db = db;
+            }
+            group_volumes.push(json!({"track": id.0, "db": db}));
+        }
+        return Ok(json!({
+            "tracks": 1,
+            "volumes": [{"track": t.0, "db": (from + applied).clamp(-144.0, 12.0)}],
+            "group_volumes": group_volumes,
+            "clamped": applied != delta
+        }));
+    }
+    if p.get("group_member_from_db").is_some() {
+        return Err(bad("mix.volume", "`group_member_from_db` requires `group_from_db`"));
+    }
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
     // to play at +12 with nothing to show it.
@@ -499,7 +550,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
             done.push(*t);
             new
         };
-        let d = new - from.unwrap_or(cur);
+        let d = new - cur;
         for id in grouped_ids(s, *t, "volume") {
             if done.contains(&id) {
                 continue;

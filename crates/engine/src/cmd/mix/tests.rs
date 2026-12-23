@@ -349,6 +349,40 @@ fn volume_absolute_on_a_whole_group_keeps_offsets() {
     assert_eq!(volumes(&e), [-10.0, -12.0]);
 }
 
+#[test]
+fn linked_display_move_preserves_offsets_at_both_stops_and_on_reversal() {
+    let mut e = grouped_demo();
+    e.session_mut().track_mut(TrackId(3)).unwrap().mixer.volume_db = -3.0;
+    e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = -9.0;
+    // Move the loudest fader through unity, then drive the quieter one into the upper
+    // stop and the loudest into the lower stop. A reversal must keep the 6 dB balance.
+    for (track, from, requested, expected, clamped) in [
+        (3, -3.0, 0.0, [0.0, -6.0], false),
+        (3, 0.0, 3.0, [3.0, -3.0], false),
+        (6, -3.0, 12.0, [12.0, 6.0], true),
+        (6, 6.0, 4.0, [10.0, 4.0], false),
+        (3, 10.0, -144.0, [-138.0, -144.0], true),
+        (3, -138.0, -135.0, [-135.0, -141.0], false),
+    ] {
+        let r = e.execute("mix.volume", &json!({"track": track, "db": requested, "group_from_db": from})).unwrap();
+        assert_eq!(volumes(&e), expected);
+        assert_eq!(r["clamped"], clamped);
+    }
+}
+
+#[test]
+fn stopped_group_origins_keep_the_visible_balance_at_unity() {
+    let mut e = grouped_demo();
+    // Both manual levels are zero, but the stopped Read display is -3 and -9.
+    let r = e.execute("mix.volume", &json!({"track": 3, "db": 0.0, "group_from_db": -3.0, "group_member_from_db": {"6": -9.0}})).unwrap();
+    assert_eq!(volumes(&e), [0.0, -6.0]);
+    assert_eq!(r["group_volumes"], json!([{"track": 3, "db": 0.0}, {"track": 6, "db": -6.0}]));
+    e.execute("mix.volume", &json!({"track": 3, "db": 3.0, "group_from_db": 0.0})).unwrap();
+    assert_eq!(volumes(&e), [3.0, -3.0]);
+    e.undo();
+    assert_eq!(volumes(&e), [0.0, -6.0]);
+}
+
 /// The fader stops at +12 dB; the reply says what each track got, and when a value was held at a stop.
 #[test]
 fn volume_held_at_the_fader_stop_is_reported() {

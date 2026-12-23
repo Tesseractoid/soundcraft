@@ -1108,7 +1108,7 @@ fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &
             drag.last_y = y;
         }
         if release.is_none() || dy != 0.0 {
-            crate::mix_window::move_track_fader(app, id, start_db, drag.db);
+            drag.db = crate::mix_window::move_track_fader(app, id, start_db, drag.db);
         }
     }
     if release.is_some() {
