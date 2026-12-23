@@ -855,7 +855,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.scope_id().with(("vol", id.0)),
             &format!("{} volume", track.name),
             &vol_text,
-            "Volume: click for a fader, Alt-click for 0 dB",
+            "Volume: hold and drag to adjust, right-click or press Enter for numeric entry, Alt-click for 0 dB",
         );
         let pan_resp = pannable.then(|| {
             readout_button(
@@ -882,7 +882,9 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, value, bold(10.0), ink);
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, Color32::from_gray(35)));
-        readout_popup(&vol, !alt).show(|ui| volume_fader(app, ui, track));
+        temporary_volume_drag(app, &vol, track, !alt);
+        let entry = vol.secondary_clicked() || (vol.clicked() && !vol.clicked_by(egui::PointerButton::Primary));
+        readout_popup(&vol, false).open_memory((entry && !alt).then_some(egui::SetOpenCommand::Toggle)).show(|ui| volume_fader(app, ui, track));
         if let Some(resp) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
         }
@@ -914,7 +916,7 @@ fn compact_route_label(p: &egui::Painter, rect: Rect, text: &str, color: Color32
 /// A readout row of the I/O column as a button, named `name` (the track's, so two tracks showing the same value differ) and its value. It lights up under the pointer, with the keyboard focus or while its popup is open,
 /// and paints nothing otherwise, so an untouched column looks the same as before.
 fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: &str) -> egui::Response {
-    let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = ui.interact(r, id, Sense::click_and_drag()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} {value}")));
     if resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
         ui.painter().rect_filled(r, 1.5, Color32::from_gray(38));
@@ -1042,4 +1044,81 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
             ui.painter().rect_filled(square(i, 1), 1.5, t.slot_empty);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct TemporaryFaderDrag {
+    start_db: f32,
+    db: f32,
+    pointer: egui::Pos2,
+    last_y: f32,
+    moved: bool,
+}
+
+/// A press-and-hold fader: it catches the value now shown by automation, so a user can take over
+/// a ride without the cap jumping to a stale manual level. The solid overlay vanishes on release.
+fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &Track, enabled: bool) {
+    let state_id = response.id.with(("temporary_io_fader_drag", app.doc_epoch));
+    let previous = response.ctx.data(|d| d.get_temp::<TemporaryFaderDrag>(state_id));
+    if previous.is_none() && !response.is_pointer_button_down_on() {
+        return;
+    }
+    // The pointer may already be somewhere else by the time this frame is drawn.
+    // Finish at the release event itself. Losing focus must never count as a move.
+    let (held, release, cancel, fine, pointer) = response.ctx.input(|i| {
+        let end = i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(Some(*pos)),
+            egui::Event::PointerGone | egui::Event::WindowFocused(false) => Some(None),
+            _ => None,
+        });
+        let cancel = !i.focused || matches!(end, Some(None));
+        let release = end.flatten();
+        (i.pointer.primary_down(), release, cancel, i.modifiers.command || i.modifiers.ctrl, i.pointer.press_origin())
+    });
+    if !held || cancel || !enabled || release.is_some() {
+        response.ctx.data_mut(|d| d.remove::<TemporaryFaderDrag>(state_id));
+    }
+    if cancel || !enabled || (!held && release.is_none()) {
+        return;
+    }
+    let id = track.id;
+    let mut drag = match previous {
+        Some(drag) => drag,
+        None => {
+            let Some(pointer) = pointer.filter(|_| response.ctx.input(|i| i.pointer.primary_pressed())) else { return };
+            let start_db = crate::mix_window::mixer_display_volume_db(app, track, id);
+            TemporaryFaderDrag { start_db, db: start_db, pointer, last_y: pointer.y, moved: false }
+        }
+    };
+    let start_db = drag.start_db;
+    let y = release.or_else(|| response.interact_pointer_pos()).map_or(drag.last_y, |p| p.y);
+    // A long stationary press also becomes a drag in egui. Never write a level or
+    // start an undo step until the pointer actually moves vertically.
+    drag.moved |= (y - drag.pointer.y).abs() > 0.5 && (response.dragged_by(egui::PointerButton::Primary) || release.is_some());
+    if drag.moved {
+        let dy = (y - drag.last_y) * if fine { 0.1 } else { 1.0 };
+        if dy != 0.0 {
+            drag.db =
+                soundcraft_model::fader_pos_to_db((soundcraft_model::fader_db_to_pos(drag.db) - dy / 130.0).clamp(0.0, 1.0)).clamp(-144.0, 12.0);
+            drag.last_y = y;
+        }
+        if release.is_none() || dy != 0.0 {
+            crate::mix_window::move_track_fader(app, id, start_db, drag.db);
+        }
+    }
+    if release.is_some() {
+        return;
+    }
+    response.ctx.data_mut(|d| d.insert_temp(state_id, drag));
+    let db = drag.db;
+    let y = drag.pointer.y - 20.0 - 130.0 * (1.0 - soundcraft_model::fader_db_to_pos(start_db));
+    egui::Area::new(response.id.with("temporary_io_fader"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fixed_pos(pos2(drag.pointer.x - 28.0, y))
+        .show(&response.ctx, |ui| {
+            let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
+            ui.painter().rect_filled(slot, 2.0, Tokens::current().counter_bg);
+            crate::widgets::fader_display(ui, slot, db);
+        });
 }
