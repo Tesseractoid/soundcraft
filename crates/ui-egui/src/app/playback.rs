@@ -40,7 +40,7 @@ impl SoundApp {
         }
         self.reset_trim_pass();
         if let Some(p) = &self.player {
-            p.update_session(self.engine.session_arc(), self.engine.state_generations());
+            p.update_session(self.trim_playback_session(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
             match looped {
                 Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
@@ -509,18 +509,22 @@ impl SoundApp {
         let mut points = Vec::new();
         for t in &self.engine.session().tracks {
             let m = t.mixer.automation_mode;
-            if writes(m, dragging && fader_track == Some(t.id), self.touched.contains(&t.id)) {
+            let trim = self.volume_trim_active(t);
+            let volume_mode = if trim && m == M::TouchLatch { M::Touch } else { m };
+            if writes(volume_mode, dragging && fader_track == Some(t.id), self.touched.contains(&t.id)) {
                 let (param, value) = match self.volume_trim.get(&t.id) {
-                    Some(db) if self.volume_trim_active(t) => ("volume_trim", *db),
+                    Some(db) if trim => ("volume_trim", *db),
                     _ => ("volume", t.mixer.volume_db),
                 };
-                points.push((t.id, param.to_string(), value, m));
+                points.push((t.id, param.to_string(), value, volume_mode));
                 self.touched.insert(t.id);
             }
             for (slot, s) in t.mixer.sends.iter().enumerate() {
                 let Some(s) = s else { continue };
-                if writes(m, dragging && send_fader == Some((t.id, slot)), self.touched_sends.contains(&(t.id, slot))) {
-                    points.push((t.id, send_lane(slot), s.level_db, m));
+                // Volume Trim must never start overwriting untouched absolute send lanes.
+                let send_mode = if trim && m == M::Write { M::Touch } else { m };
+                if writes(send_mode, dragging && send_fader == Some((t.id, slot)), self.touched_sends.contains(&(t.id, slot))) {
+                    points.push((t.id, send_lane(slot), s.level_db, send_mode));
                     self.touched_sends.insert((t.id, slot));
                 }
             }

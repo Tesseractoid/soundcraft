@@ -358,6 +358,7 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
             true,
             &mode_name,
         );
+        crate::mix_window::trim_outline(app, ui, aresp.rect, track);
         egui::Popup::menu(&aresp).show(|ui| {
             crate::mix_window::automation_menu(app, ui, track);
         });
@@ -426,6 +427,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
             true,
             &mode_name,
         );
+        crate::mix_window::trim_outline(app, ui, aresp.rect, track);
         egui::Popup::menu(&aresp).show(|ui| {
             crate::mix_window::automation_menu(app, ui, track);
         });
@@ -868,9 +870,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
-        if vol.clicked() && alt && !trimming && m.volume_db.abs() > f32::EPSILON {
-            // Merged, so a reset during an automation pass joins the pass's undo step; the merge ends by itself on the next frame.
-            let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": 0.0}), &format!("fader:{}", id.0));
+        if vol.clicked() && alt && !trimming && (display_db.abs() > f32::EPSILON || m.volume_db.abs() > f32::EPSILON) {
+            crate::mix_window::commit_volume(app, id, 0.0);
         }
         if let Some(resp) = &pan_resp
             && resp.clicked()
@@ -1112,6 +1113,6 @@ fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &
         .show(&response.ctx, |ui| {
             let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
             ui.painter().rect_filled(slot, 2.0, Tokens::current().counter_bg);
-            crate::widgets::fader_display(ui, slot, db);
+            crate::widgets::fader_display(ui, slot, db, app.trim_lit(track));
         });
 }

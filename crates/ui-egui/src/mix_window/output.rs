@@ -4,7 +4,7 @@
 use super::routing::route_name;
 use super::sends::{Readout, editable_readout, parse_db, parse_pan};
 use super::{
-    SoundApp, Tokens, TrackId, TrackKind, db_text, fader, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
+    SoundApp, Tokens, TrackId, TrackKind, db_text, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
 };
 
 /// Open the Output window on `track`, or close it when it already shows that track.
@@ -115,10 +115,10 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 // is open still picks one node.
                 let trimming = app.volume_trim_active(&track);
                 let label = if trimming { crate::localized_format!("{} output trim level", name) } else { format!("{name} output level") };
-                if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &label)
+                if let Some(db) = crate::widgets::volume_fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &label, app.trim_lit(&track))
                     && (!trimming || ui.input(|i| i.pointer.primary_down()))
                 {
-                    let start = app.trim_display_db(&track).unwrap_or(track.mixer.volume_db);
+                    let start = display_db;
                     super::move_track_fader(app, id, start, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());
