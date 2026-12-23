@@ -1,14 +1,11 @@
 use super::layout::{sample_at, x_of};
 use super::{Align2, AutoParam, Color32, Pos2, Rect, Samples, Session, Shape, Stroke, Tokens, Track, TrackKind, pos2, regular};
+use soundcraft_model::TrackPlugins;
 
-pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect) {
+pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect, writing_trim: bool) {
     let t = Tokens::current();
     let range = lane_range(track, p);
-    let def = match p {
-        AutoParam::Volume => track.mixer.volume_db,
-        AutoParam::Pan(i) => track.mixer.pan.get(usize::from(*i)).copied().unwrap_or(0.0),
-        _ => 0.0,
-    };
+    let def = set_value(track, p);
     let yv = |v: f32| auto_y(lane, range, v);
     let lanes = track.lane(p);
     let pts: Vec<(f32, f32)> = match lanes {
@@ -27,16 +24,68 @@ pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Trac
         _ => vec![(lane.min.x, yv(def)), (lane.max.x, yv(def))],
     };
     let line: Vec<Pos2> = pts.iter().map(|(x, y)| pos2(*x, *y)).collect();
-    painter.add(Shape::line(line, Stroke::new(1.5, t.automation_line)));
+    let trim_param = crate::app::volume_trim_param();
+    let gold = Color32::from_rgb(235, 179, 45);
+    let overlay = track.lane(&trim_param).filter(|l| *p == AutoParam::Volume && !l.points.is_empty());
+    let ink = if *p == trim_param {
+        gold
+    } else if overlay.is_some() {
+        Color32::BLACK
+    } else {
+        t.automation_line
+    };
+    if let Some(trim) = overlay {
+        // Sample both curves at the same times. Bound drawing work by the visible width.
+        let width = lane.width().ceil().clamp(1.0, 8192.0) as usize;
+        let mut offsets = Vec::with_capacity(width + 1);
+        let mut result = Vec::with_capacity(width + 1);
+        for i in 0..=width {
+            let x = lane.left() + lane.width() * i as f32 / width as f32;
+            let at = sample_at(s, tl, x);
+            let delta = trim.value_at(at, 0.0);
+            let base = lanes.map_or(def, |l| l.value_at(at, def));
+            offsets.push(pos2(x, yv(delta)));
+            result.push(pos2(x, yv(base + delta)));
+        }
+        painter.add(Shape::line(result, Stroke::new(1.5, Color32::from_rgb(56, 146, 235))));
+        painter.add(Shape::line(offsets, Stroke::new(1.5, if writing_trim { Color32::RED } else { gold })));
+    }
+    painter.add(Shape::line(line, Stroke::new(1.5, ink)));
     if let Some(l) = lanes {
         for pt in &l.points {
             let x = x_of(s, tl, pt.at);
             if x > lane.min.x - 4.0 && x < lane.max.x + 4.0 {
-                painter.circle(pos2(x, yv(pt.value)), 3.0, Color32::from_rgb(40, 40, 40), Stroke::new(1.5, t.automation_line));
+                painter.circle(pos2(x, yv(pt.value)), 3.0, Color32::from_rgb(40, 40, 40), Stroke::new(1.5, ink));
             }
         }
     }
-    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, p.label(), regular(10.0), t.text_dim);
+    painter.text(
+        pos2(lane.min.x + 6.0, lane.min.y + 9.0),
+        Align2::LEFT_CENTER,
+        if *p == trim_param { crate::localization::text("Volume Trim").to_string() } else { soundcraft_model::auto_param_label(p) },
+        regular(10.0),
+        t.text_dim,
+    );
+}
+
+/// What a control is set to: a lane without automation runs there.
+fn set_value(track: &Track, p: &AutoParam) -> f32 {
+    let m = &track.mixer;
+    let send = |i: u8| m.sends.get(usize::from(i)).and_then(Option::as_ref);
+    let switch = |on: bool| f32::from(u8::from(on));
+    match p {
+        AutoParam::Volume => m.volume_db,
+        AutoParam::Pan(i) => m.pan.get(usize::from(*i)).copied().unwrap_or(0.0),
+        AutoParam::Mute => switch(m.mute),
+        AutoParam::SendLevel(i) => send(*i).map_or(-144.0, |s| s.level_db),
+        AutoParam::SendPan(i) => send(*i).map_or(0.0, |s| s.pan),
+        AutoParam::SendMute(i) => switch(send(*i).is_some_and(|s| s.mute)),
+        AutoParam::Plugin { slot, param } => {
+            let Some(ins) = m.inserts.get(usize::from(*slot)).and_then(Option::as_ref) else { return 0.0 };
+            let default = || soundcraft_dsp::plugin_info(&ins.plugin).and_then(|i| i.param(param)).map_or(0.0, |x| x.default);
+            ins.params.get(param).copied().unwrap_or_else(default)
+        }
+    }
 }
 
 /// The values an automation lane spans, bottom to top.
@@ -63,7 +112,8 @@ pub(super) fn auto_value(lane: Rect, (lo, hi): (f32, f32), y: f32) -> f32 {
 
 /// The automation a track's lane draws: its view's, or volume on the tracks that always show it.
 pub(super) fn shown_automation(track: &Track) -> Option<AutoParam> {
-    AutoParam::parse(&track.view).or_else(|| matches!(track.kind, TrackKind::Master | TrackKind::Aux | TrackKind::Vca).then_some(AutoParam::Volume))
+    soundcraft_model::parse_auto_param(&track.view)
+        .or_else(|| matches!(track.kind, TrackKind::Master | TrackKind::Aux | TrackKind::Vca).then_some(AutoParam::Volume))
 }
 
 /// The drawn breakpoint nearest `pos`, within grabbing distance.
@@ -81,8 +131,11 @@ pub(super) fn breakpoint_at(s: &Session, tl: Rect, lane: Rect, track: &Track, p:
 }
 
 pub(super) fn plugin_range(track: &Track, p: &AutoParam) -> (f32, f32) {
+    if *p == crate::app::volume_trim_param() {
+        return (-60.0, 12.0);
+    }
     if let AutoParam::Plugin { slot, param } = p
-        && let Some(Some(ins)) = track.mixer.inserts.get(usize::from(*slot))
+        && let Some(ins) = track.plugin_at(*slot)
         && let Some(info) = crate::mix_window::plugin_info(&ins.plugin)
         && let Some(pi) = info.param(param)
     {
@@ -104,7 +157,10 @@ pub(super) fn automation_id(p: &AutoParam) -> String {
     }
 }
 
-/// A slot as `AutoParam::parse` reads it: a letter for 0..=25, the number beyond that.
+/// A slot as `soundcraft_model::parse_auto_param` reads it: a letter for 0..=25, the number beyond that.
 fn slot_id(i: u8) -> String {
+    if i == soundcraft_model::INSTRUMENT_AUTO_SLOT {
+        return "instrument".into();
+    }
     if i < 26 { char::from(b'a' + i).to_string() } else { i.to_string() }
 }

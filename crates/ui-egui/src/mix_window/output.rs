@@ -12,18 +12,9 @@ pub(crate) fn toggle_output_window(app: &mut SoundApp, track: TrackId) {
     app.ui.output_window = (app.ui.output_window != Some(track)).then_some(track);
 }
 
-/// Draw the Output window; Escape closes it, unless a menu, a text field or a dialog takes it.
+/// Draw the Output window; Escape closes it when it is the topmost floating window ([`crate::panels::floating`]).
 pub(crate) fn output_window(app: &mut SoundApp, ctx: &egui::Context) {
-    // As for the Send window: whether this Escape was a menu's or a text field's comes from the
-    // last frame, because egui closes them before this runs.
-    let busy_id = egui::Id::unique("output_window_escape");
-    let busy = ctx.data(|d| d.get_temp(busy_id)).unwrap_or(false) || app.dialogs.open.is_some() || app.ui.show_search;
-    if !busy && crate::framework::escape_pressed(ctx) {
-        app.ui.output_window = None;
-    }
     output_window_contents(app, ctx);
-    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused();
-    ctx.data_mut(|d| d.insert_temp(busy_id, busy));
 }
 
 /// The window for the remembered track; closes it when that track no longer exists.
@@ -40,7 +31,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     let doc = app.doc_epoch;
     let mut open = true;
     let title = if app.volume_trim_active(&track) { crate::localized_format!("{} · Output · Trim", name) } else { format!("{name} · Output") };
-    egui::Window::new(title)
+    let shown = egui::Window::new(title)
         .id(egui::Id::unique("output_window"))
         .open(&mut open)
         .auto_sized()
@@ -50,6 +41,15 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
                 ui.label(egui::RichText::new(route_name(app, &track.mixer.output)).color(t.counter_text));
+                let mode = track.mixer.automation_mode;
+                let label = crate::localized_format!("auto {}", crate::localization::text(mode.label()));
+                let mut button = egui::Button::new(label.as_str());
+                if app.trim_lit(&track) {
+                    button = if app.trim_writing(id) { button.fill(t.auto_write) } else { button.fill(Tokens::DARK.meter_yellow) };
+                }
+                let selector = ui.add_sized(vec2(112.0, 19.0), button);
+                super::trim_outline(app, ui, selector.rect, &track);
+                egui::Popup::menu(&selector).show(|ui| super::automation_menu(app, ui, &track));
                 if track.kind != TrackKind::Master {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -67,7 +67,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                 }
                 // The stereo knobs, as on the track's strip; a surround panner stays in the Mix window.
-                if !track.mixer.pan.is_empty() && track.kind != TrackKind::Vca && !surround_panned(app, &track) {
+                if !track.mixer.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind) && !surround_panned(app, &track) {
                     ui.horizontal(|ui| {
                         let n = track.mixer.pan.len().min(2);
                         ui.add_space(((ui.available_width() - 36.0 * n as f32) / 2.0).max(0.0));
@@ -144,6 +144,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     if !open {
         app.ui.output_window = None;
     }
