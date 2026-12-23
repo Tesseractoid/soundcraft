@@ -2,12 +2,27 @@ use super::layout::{sample_at, x_of};
 use super::{Align2, AutoParam, Color32, Pos2, Rect, Samples, Session, Shape, Stroke, Tokens, Track, TrackKind, pos2, regular};
 use soundcraft_model::TrackPlugins;
 
-pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect, writing_trim: bool) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_automation(
+    painter: &egui::Painter,
+    s: &Session,
+    track: &Track,
+    p: &AutoParam,
+    tl: Rect,
+    lane: Rect,
+    writing_trim: bool,
+    stroke: Option<&[(Samples, f32)]>,
+) {
     let t = Tokens::current();
     let range = lane_range(track, p);
     let def = set_value(track, p);
     let yv = |v: f32| auto_y(lane, range, v);
-    let lanes = track.lane(p);
+    let preview = stroke.map(|points| {
+        let mut lane = track.lane(p).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(p.clone()));
+        soundcraft_model::draw_automation_stroke(&mut lane, points, def);
+        lane
+    });
+    let lanes = preview.as_ref().or_else(|| track.lane(p));
     let pts: Vec<(f32, f32)> = match lanes {
         Some(l) if !l.points.is_empty() => {
             let mut v: Vec<(f32, f32)> = Vec::new();
@@ -70,6 +85,9 @@ pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Trac
 
 /// What a control is set to: a lane without automation runs there.
 fn set_value(track: &Track, p: &AutoParam) -> f32 {
+    if *p == crate::app::volume_trim_param() {
+        return 0.0;
+    }
     let m = &track.mixer;
     let send = |i: u8| m.sends.get(usize::from(i)).and_then(Option::as_ref);
     let switch = |on: bool| f32::from(u8::from(on));

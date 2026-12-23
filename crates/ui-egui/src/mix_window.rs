@@ -1417,13 +1417,14 @@ fn commit_volume_inner(app: &mut SoundApp, id: TrackId, db: f32, dragging: bool)
         return;
     }
     let Some(track) = app.engine.session().track(id) else { return };
-    // In playing Read the cap returns to the ride after a reset. Repeating a static
-    // reset must not move the group again. A real drag still starts from the visible
-    // level, even when its first step happens to equal the previous static value.
-    if !dragging && app.is_playing() && track.mixer.automation_mode == soundcraft_model::AutomationMode::Read && track.mixer.volume_db == db {
+    // A reset in playing Read edits the static level, not the repeating ride.
+    // Dragging still starts from the visible fader, but a discrete reset must
+    // never apply the same automation-to-unity delta again.
+    let static_reset = !dragging && app.is_playing() && track.mixer.automation_mode == soundcraft_model::AutomationMode::Read;
+    let from = if static_reset { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
+    if static_reset && from == db {
         return;
     }
-    let from = mixer_display_volume_db(app, track, id);
     let mut params = json!({"track": id.0, "db": db, "group_from_db": from});
     if !app.is_playing() {
         let session = app.engine.session();
@@ -2001,15 +2002,15 @@ mod tests {
         app.engine.transport.playing = true;
         let levels = |app: &crate::SoundApp| [lead, other].map(|id| app.engine.session().track(id).unwrap().mixer.volume_db);
         super::commit_volume(&mut app, lead, 0.0);
-        assert_eq!(levels(&app), [0.0, 9.0], "the first reset moves the group by the visible move");
+        assert_eq!(levels(&app), [0.0, 0.0], "the first reset moves the group by the static move");
         super::commit_volume(&mut app, lead, 0.0);
-        assert_eq!(levels(&app), [0.0, 9.0], "the next reset must not move the group again");
+        assert_eq!(levels(&app), [0.0, 0.0], "the next reset must not move the group again");
         // A real drag from the ride to the current stored value still moves the group.
         super::move_track_fader(&mut app, lead, -12.0, -10.0);
-        assert_eq!(levels(&app), [-10.0, 11.0]);
+        assert_eq!(levels(&app), [-10.0, 2.0]);
         app.gesture = None;
         super::move_track_fader(&mut app, lead, -12.0, -10.0);
-        assert_eq!(levels(&app), [-11.0, 12.0], "a genuine drag is not treated as a repeated reset");
+        assert_eq!(levels(&app), [-10.0, 4.0], "a genuine drag is not treated as a repeated reset");
     }
 
     #[test]
@@ -2116,6 +2117,55 @@ mod tests {
             h.event(Event::PointerButton { pos: reverse, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
             h.run_steps(2);
             balanced(&h);
+            // Each member can park the complete group at silence in one drag,
+            // then another gesture can reverse it without losing the original offsets.
+            for name in ["Lead level", "Other level", "Quiet level"] {
+                let slot = super::fader_slot(h.get_by_label(name).rect());
+                let from = slot.center();
+                let bottom = from + vec2(0.0, slot.height());
+                h.event(Event::PointerMoved(from));
+                h.step();
+                h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                h.step();
+                h.event(Event::PointerMoved(bottom));
+                h.run_steps(2);
+                h.event(Event::PointerButton { pos: bottom, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                h.run_steps(3);
+                assert_eq!(levels(&h), [-144.0; 3], "{name}: all faders must reach silence");
+                h.event(Event::PointerMoved(from));
+                h.step();
+                h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                h.step();
+                let raised = from - vec2(0.0, slot.height() * 0.35);
+                h.event(Event::PointerMoved(raised));
+                h.run_steps(2);
+                h.event(Event::PointerButton { pos: raised, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                h.run_steps(3);
+                balanced(&h);
+            }
+            if read {
+                h.state_mut().engine.transport_requests.push(crate::TransportRequest::PlayFrom(0));
+                h.state_mut().handle_transport(0.0);
+                h.run_steps(3);
+                assert!(h.state().is_playing());
+                let from = h.get_by_label("Lead level").rect().center();
+                let mut previous = None;
+                for _ in 0..3 {
+                    h.event(Event::PointerMoved(from));
+                    h.event(Event::ModifiersChanged(Modifiers::ALT));
+                    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT });
+                    h.step();
+                    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::ALT });
+                    h.run_steps(3);
+                    let levels = ids.map(|id| h.state().engine.session().track(id).unwrap().mixer.volume_db);
+                    if let Some(previous) = previous {
+                        assert_eq!(levels, previous, "repeated option-reset moved the group");
+                    }
+                    previous = Some(levels);
+                    h.event(Event::ModifiersChanged(Modifiers::NONE));
+                    h.run_steps(30);
+                }
+            }
         }
     }
 

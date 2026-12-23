@@ -29,7 +29,7 @@ fn lane_line(s: &Session, track: soundcraft_model::TrackId, param: &AutoParam) -
     let lane = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
     let h = Harness::builder()
         .with_context_setup(|ctx| crate::fonts::install(ctx, true))
-        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane, false));
+        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane, false, None));
     let lines = h.output().shapes.iter().filter_map(|x| if let egui::Shape::Path(line) = &x.shape { Some(&line.points) } else { None });
     let heights: Vec<f32> = lines.flatten().map(|p| p.y).collect();
     assert!(heights.iter().all(|y| *y == heights[0]), "{param:?}: {heights:?}");
@@ -7848,4 +7848,34 @@ fn middle_pan_focus_round_trip_cancels_before_later_motion() {
     h.step();
     assert!(h.state().edit_layout.middle_pan.is_none());
     assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
+}
+
+#[test]
+fn pencil_stroke_previews_before_release_and_replaces_underlying_points() {
+    let (mut h, track, [a, b], _) = breakpoints_over_a_clip("pencil");
+    let before = volume_points(&h, track);
+    let start = a + vec2(-10.0, -12.0);
+    let end = b + vec2(10.0, -12.0);
+    h.drag_at(start);
+    h.step();
+    h.hover_at(start + vec2(20.0, 0.0));
+    h.step();
+    h.hover_at(end);
+    h.step();
+    let points = match &h.state().gesture {
+        Some(crate::Gesture::Pencil { points, .. }) => points.clone(),
+        _ => panic!("expected held pencil"),
+    };
+    assert!(points.len() >= 2);
+    assert_eq!(volume_points(&h, track), before, "preview does not edit the document");
+    let session = h.state().engine.session_arc();
+    let t = session.track(track).unwrap();
+    let mut preview = t.lane(&AutoParam::Volume).unwrap().clone();
+    soundcraft_model::draw_automation_stroke(&mut preview, &points, 0.0);
+    assert!(preview.value_at(before[0].0, 0.0) > -39.0);
+    h.drop_at(end);
+    h.step();
+    assert!(volume_points(&h, track).iter().all(|p| !before.contains(p)));
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(volume_points(&h, track), before);
 }

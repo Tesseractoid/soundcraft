@@ -207,7 +207,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|volume_trim|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param: volume|volume_trim|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from? | points: [[sample, value], ...]}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             set_point
         ),
@@ -491,24 +491,53 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let requested = abs.unwrap_or(f64::from(from)) as f32;
         let requested = if requested.is_finite() { requested } else { from };
-        let delta = requested - from;
+        let mut key: Vec<_> = starts.iter().map(|&(id, _)| id).collect();
+        key.sort_unstable();
+        let parked = e.group_floor.get(&key).filter(|_| starts.iter().all(|&(_, db)| db == -144.0)).cloned();
+        let quietest = starts.iter().map(|&(_, db)| db).fold(12.0f32, f32::min);
+        if key.len() > 1 && (requested <= -144.0 || (requested < from && requested - from <= -144.0 - quietest)) {
+            if parked.is_none() && starts.iter().any(|&(_, db)| db > -144.0) {
+                let offsets = starts.iter().map(|&(id, db)| (id, -144.0 + db - quietest)).collect();
+                e.group_floor.insert(key, offsets);
+            }
+            let mut volumes = Vec::new();
+            for (id, _) in starts {
+                if e.session().track(id).is_some_and(|tr| tr.mixer.volume_db != -144.0) {
+                    if let Some(tr) = e.session_mut().track_mut(id) {
+                        tr.mixer.volume_db = -144.0;
+                    }
+                }
+                volumes.push(json!({"track": id.0, "db": -144.0}));
+            }
+            return Ok(json!({"tracks": 1, "volumes": [{"track": t.0, "db": -144.0}], "group_volumes": volumes, "clamped": requested != -144.0}));
+        }
+        // Restore the balance when leaving the common floor. Treat the requested
+        // value as the grabbed fader's absolute target, including a unity reset.
+        let restoring = parked.is_some();
+        if let Some(offsets) = parked {
+            starts = offsets;
+        }
+        let lead_origin = starts.iter().find(|&&(id, _)| id == t).map_or(from, |&(_, db)| db);
+        let delta = requested - lead_origin;
         let low = starts.iter().map(|(_, db)| -144.0 - db).fold(-156.0f32, f32::max);
         let high = starts.iter().map(|(_, db)| 12.0 - db).fold(156.0f32, f32::min);
         let applied = delta.clamp(low, high);
         let mut group_volumes = Vec::new();
         for (id, origin) in starts {
-            if id != t && applied == 0.0 {
+            if id != t && applied == 0.0 && !restoring {
                 continue;
             }
             let db = (origin + applied).clamp(-144.0, 12.0);
-            if let Some(tr) = e.session_mut().track_mut(id) {
+            if e.session().track(id).is_some_and(|tr| tr.mixer.volume_db != db)
+                && let Some(tr) = e.session_mut().track_mut(id)
+            {
                 tr.mixer.volume_db = db;
             }
             group_volumes.push(json!({"track": id.0, "db": db}));
         }
         return Ok(json!({
             "tracks": 1,
-            "volumes": [{"track": t.0, "db": (from + applied).clamp(-144.0, 12.0)}],
+            "volumes": [{"track": t.0, "db": (lead_origin + applied).clamp(-144.0, 12.0)}],
             "group_volumes": group_volumes,
             "clamped": applied != delta
         }));
@@ -1974,6 +2003,36 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let cmd = "automation.set_point";
     let tracks = tracks_required(e, cmd, p)?;
     let parsed = parsed_lane(p, cmd)?;
+    if let Some(points) = p.get("points") {
+        let points = points.as_array().filter(|p| !p.is_empty()).ok_or_else(|| bad(cmd, "`points` must be a non-empty array"))?;
+        let points = points
+            .iter()
+            .map(|point| {
+                let at = point
+                    .get(0)
+                    .and_then(Value::as_i64)
+                    .filter(|v| (0..soundcraft_time::MAX_POSITION).contains(v))
+                    .ok_or_else(|| bad(cmd, "invalid stroke position"))?;
+                let value = point
+                    .get(1)
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32)
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| bad(cmd, "invalid stroke value"))?;
+                Ok((at, value))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        check_instrument_lane(e, cmd, &tracks, &parsed)?;
+        let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
+        validate_automation_lanes(e, cmd, &lanes)?;
+        for (id, param) in lanes {
+            if let Some(track) = e.session_mut().track_mut(id) {
+                let default = current_value(track, &param);
+                soundcraft_model::draw_automation_stroke(track.lane_mut(&param), &points, default);
+            }
+        }
+        return Ok(json!({"points": points.len()}));
+    }
     let at = position_param(e, cmd, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let from = position_param(e, cmd, p, "from")?;
     let v = p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`value` required"))? as f32;
@@ -2016,6 +2075,9 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// The static (non-automated) value of a parameter on a track.
 pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
+    if *param == super::trim_param() {
+        return 0.0;
+    }
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
         AutoParam::Pan(i) => tr.mixer.pan.get(usize::from(*i)).copied().unwrap_or(0.0),

@@ -246,6 +246,8 @@ impl Clipboard {
     }
 }
 
+type GroupFloor = std::collections::BTreeMap<Vec<TrackId>, Vec<(TrackId, f32)>>;
+
 #[derive(Debug, Clone)]
 struct HistoryEntry {
     label: String,
@@ -255,6 +257,7 @@ struct HistoryEntry {
     after: undo_options::Options,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
     gens: Arc<StateGenerations>,
+    group_floor: GroupFloor,
 }
 
 /// Per plugin slot (track, insert index or `soundcraft_mix::INSTRUMENT_SLOT`), the generation of
@@ -294,6 +297,8 @@ pub struct Engine {
     #[cfg(any(unix, windows))]
     pub defer_catalog: bool,
     doc: Arc<Session>,
+    // Relative offsets of groups temporarily parked at physical silence.
+    group_floor: GroupFloor,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     /// See [`Engine::state_generations`].
@@ -483,6 +488,7 @@ impl Engine {
             defer_catalog: false,
             saved: Arc::clone(&doc),
             doc,
+            group_floor: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             state_gens: Arc::default(),
@@ -707,6 +713,7 @@ impl Engine {
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
         self.redo.clear();
+        self.group_floor.clear();
         self.renew_state_generations();
         self.merge_key = None;
         self.merge_start = None;
@@ -846,13 +853,14 @@ impl Engine {
         self.tap_step = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
+        let group_floor = std::mem::replace(&mut self.group_floor, h.group_floor);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         let (before, after) = self.keep_options(&cur, &h.before, &h.after);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after });
+        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, group_floor, before, after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -866,13 +874,14 @@ impl Engine {
         self.merge_start = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
+        let group_floor = std::mem::replace(&mut self.group_floor, h.group_floor);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         let (after, before) = self.keep_options(&cur, &h.after, &h.before);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after });
+        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, group_floor, before, after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -980,15 +989,15 @@ impl Engine {
     /// Record an undo point manually (for interactive gestures committed by the UI).
     pub fn push_undo(&mut self, label: &str, before: Arc<Session>) {
         let gens = Arc::clone(&self.state_gens);
-        self.push_history(label, before, gens);
+        self.push_history(label, before, gens, self.group_floor.clone());
     }
 
-    fn push_history(&mut self, label: &str, before: Arc<Session>, gens: Arc<StateGenerations>) {
+    fn push_history(&mut self, label: &str, before: Arc<Session>, gens: Arc<StateGenerations>, group_floor: GroupFloor) {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, before: from, after: to });
+        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, group_floor, before: from, after: to });
         let excess = self.undo.len().saturating_sub(self.history_limit);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.
@@ -1034,6 +1043,7 @@ impl Engine {
         }
         let before = Arc::clone(&self.doc);
         let gens = Arc::clone(&self.state_gens);
+        let group_floor = self.group_floor.clone();
         let rev = self.revision;
         let dirty = self.dirty;
         self.undo_name = None;
@@ -1045,6 +1055,7 @@ impl Engine {
             Err(p) => {
                 self.doc = before;
                 self.state_gens = gens;
+                self.group_floor = group_floor;
                 self.revision = rev.wrapping_add(1);
                 self.dirty = dirty;
                 (self.clipboard, self.messages, self.transport_requests, self.last_selection) = side_effects;
@@ -1093,9 +1104,14 @@ impl Engine {
                 if !Arc::ptr_eq(&before, &self.doc) {
                     self.zoom_fit.forget_gone(&before, &self.doc);
                 }
+                if !Arc::ptr_eq(&before, &self.doc) {
+                    // Do not restore stale offsets after an independent edit to a member.
+                    let doc = &self.doc;
+                    self.group_floor.retain(|members, _| members.iter().all(|id| doc.track(*id).is_some_and(|t| t.mixer.volume_db == -144.0)));
+                }
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
                     let label = self.undo_name.take().unwrap_or(spec.label);
-                    self.push_history(label, before, gens);
+                    self.push_history(label, before, gens, group_floor);
                 }
                 if spec.journal {
                     self.journal_append(id, params);
@@ -1105,6 +1121,7 @@ impl Engine {
             Err(e) => {
                 // Commands must not leave half-applied edits behind.
                 self.state_gens = gens;
+                self.group_floor = group_floor;
                 if !Arc::ptr_eq(&before, &self.doc) {
                     self.doc = before;
                     self.revision = self.revision.wrapping_add(1);
@@ -1234,6 +1251,7 @@ impl Engine {
         let (Some(start), Some(h)) = (self.merge_start.take(), self.undo.pop()) else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.state_gens = h.gens;
+        self.group_floor = h.group_floor;
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
