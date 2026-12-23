@@ -1,0 +1,43 @@
+name: Final fader test build (Apple Silicon)
+on:
+  push:
+    branches: [test/macos-faders-1f70c4f]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      SOUNDCRAFT_BUILD_SHA: 1f70c4fbacbf67b1a248274ff1b675949f55736e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1f70c4fbacbf67b1a248274ff1b675949f55736e
+          persist-credentials: false
+      - name: Verify exact source and architecture
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOUNDCRAFT_BUILD_SHA"
+          test "$(uname -m)" = arm64
+      - run: rustup update stable --no-self-update
+      - run: rustup target add aarch64-apple-darwin
+      - name: Build unsigned test DMG
+        run: bash packaging/macos/package.sh --arch aarch64
+      - name: Upload test build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: SoundCraft-faders-apple-silicon-1f70c4f
+          path: dist/release/soundcraft-*-macos-aarch64.dmg
+          if-no-files-found: error
+          retention-days: 7
+      - name: Run focused engine regressions
+        run: |
+          cargo test --release --locked -p soundcraft-engine --lib grouped_floor_restores_balance_after_release_undo_and_redo --target aarch64-apple-darwin
+          cargo test --release --locked -p soundcraft-engine --lib pencil_stroke_replaces_old_points_in_one_undo_step --target aarch64-apple-darwin
+      - name: Run focused UI regressions
+        run: |
+          cargo test --release --locked -p soundcraft-ui-egui --lib pointer_grouped_mix_faders_keep_balance_at_unity_and_reverse_at_limits --target aarch64-apple-darwin
+          cargo test --release --locked -p soundcraft-ui-egui --lib repeated_reset_of_a_playing_read_track_moves_the_group_once --target aarch64-apple-darwin
+          cargo test --release --locked -p soundcraft-ui-egui --lib pencil_stroke_previews_before_release_and_replaces_underlying_points --target aarch64-apple-darwin
