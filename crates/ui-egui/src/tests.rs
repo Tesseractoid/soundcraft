@@ -2314,13 +2314,18 @@ fn trim_coalesces_only_at_the_selected_boundary() {
         let (mut app, kick, sec) = kick_ride("latch");
         app.trim_coalesce = policy;
         app.set_volume_trim(kick, true);
+        // The demo opens at the Verse marker, not at zero. The sample checked
+        // below must lie inside the written pass on the flat portion of the ride.
+        app.run("transport.locate", json!({"at": 0})).unwrap();
         app.run("transport.play", json!({})).unwrap();
         play_frames(&mut app, 4);
+        let start = app.engine.transport.position;
         app.pointer_down = true;
         crate::mix_window::move_track_fader(&mut app, kick, 0.0, 2.0);
         play_frames(&mut app, 24);
         let_go(&mut app);
-        stop_pass(&mut app);
+        let stop = stop_pass(&mut app);
+        assert!(start < sec && sec < stop, "the sample must be inside the written Trim pass");
         assert_eq!(kick_volume(&app, sec), if policy == C::Pass { -8.0 } else { -10.0 });
         app.set_volume_trim(kick, false);
         assert_eq!(kick_volume(&app, sec), if policy == C::Manual { -10.0 } else { -8.0 });
