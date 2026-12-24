@@ -538,7 +538,8 @@ fn small_edit_io_paints_default_route_names_in_full() {
         assert!(selector.value().is_some_and(|value| value == route));
         let target = selector.rect();
         h.hover_at(target.center());
-        for _ in 0..8 {
+        // At 60 Hz, 30 frames allow 0.5 s for the 0.4 s tooltip delay.
+        for _ in 0..30 {
             step(&mut h);
         }
         assert!(
