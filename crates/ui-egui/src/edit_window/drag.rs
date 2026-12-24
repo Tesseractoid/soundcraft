@@ -1,9 +1,7 @@
-use super::automation::{auto_value, automation_id, lane_range, plugin_range};
+use super::automation::{auto_value, automation_id, lane_range};
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at};
-use super::{
-    Arc, AutoParam, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2,
-};
+use super::{Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2};
 use std::borrow::Cow;
 
 /// A Grabber gesture and the resolved move shown by its latest preview.
@@ -245,21 +243,15 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
         }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(t) = s.track(*track)
-                && let Some(param) = soundcraft_model::parse_auto_param(&t.view)
+                && let Some(param) = super::automation::shown_automation(t)
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
             {
                 let lane = lane_rect(&s, t, rect(*row), tl);
-                let (lo, hi, _) = param.range();
-                let (lo, hi) = if matches!(param, AutoParam::Volume | AutoParam::SendLevel(_)) {
-                    (-60.0, 12.0)
-                } else if matches!(param, AutoParam::Plugin { .. }) {
-                    plugin_range(t, &param)
-                } else {
-                    (lo, hi)
-                };
-                let k = ((lane.max.y - 4.0 - p.y) / (lane.height() - 8.0)).clamp(0.0, 1.0);
-                if points.last().is_none_or(|(a, _)| (at - a).abs() as f64 > s.edit.zoom.samples_per_px * 3.0) {
-                    points.push((at, lo + (hi - lo) * k));
+                let at = at.min(soundcraft_time::MAX_POSITION - 1);
+                let value = auto_value(lane, lane_range(t, &param), p.y);
+                if points.last().is_none_or(|&(a, v)| a != at || v != value) {
+                    points.push((at, value));
+                    ctx.request_repaint();
                 }
             }
         }
@@ -326,11 +318,10 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::TrimEnd { clip, to, .. }) => trim_clip(app, clip, to, false),
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
         Some(Gesture::Pencil { track, points }) => {
-            if let Some(param) = s.track(track).and_then(|t| soundcraft_model::parse_auto_param(&t.view)) {
-                let pid = automation_id(&param);
-                for (a, v) in points {
-                    let _ = app.run("automation.set_point", json!({"track": track.0, "param": pid, "at": a, "value": v}));
-                }
+            if let Some(param) = s.track(track).and_then(super::automation::shown_automation)
+                && !points.is_empty()
+            {
+                let _ = app.run("automation.set_point", json!({"track": track.0, "param": automation_id(&param), "points": points}));
             }
         }
         Some(Gesture::ZoomBox { start }) => {

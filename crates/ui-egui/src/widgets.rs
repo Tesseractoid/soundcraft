@@ -519,9 +519,26 @@ pub fn fader_slot(r: Rect) -> Rect {
 /// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
+    volume_fader(ui, r, db, id, name, false)
+}
+
+pub(crate) fn volume_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, trim: bool) -> Option<f32> {
+    fader_inner(ui, r, db, Some((id, name)), trim)
+}
+
+/// Paint a fader without accepting pointer input. Used for the temporary I/O dragger, whose
+/// originating readout owns the drag for its whole lifetime.
+pub fn fader_display(ui: &mut Ui, r: Rect, db: f32, trim: bool) {
+    let _ = fader_inner(ui, r, db, None, trim);
+}
+
+fn fader_inner(ui: &mut Ui, r: Rect, db: f32, interaction: Option<(egui::Id, &str)>, trim: bool) -> Option<f32> {
     let t = Tokens::current();
-    let resp = ui.interact(r, id, Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
+    let resp = interaction.map(|(id, name)| {
+        let resp = ui.interact(r, id, Sense::click_and_drag());
+        resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
+        resp
+    });
     let p = ui.painter();
     let slot = fader_slot(r);
     let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
@@ -545,6 +562,7 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     let g = Color32::from_gray;
     p.rect_filled(cap, 3.0, g(34));
     let face = cap.shrink(1.0);
+    let g = |v: u8| if trim && v > 40 { Tokens::DARK.meter_yellow.gamma_multiply(f32::from(v) / 210.0) } else { Color32::from_gray(v) };
     rounded_vgradient(p, face, 2.0, g(236), g(104));
     vgradient(p, Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0), g(214), g(150));
     p.hline(face.min.x + 2.0..=face.max.x - 2.0, face.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(110)));
@@ -552,13 +570,20 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
         p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(34), Stroke::NONE));
     }
+    resp.and_then(|resp| fader_drag_value(ui, slot, db, &resp))
+}
+
+fn fader_drag_value(ui: &Ui, slot: Rect, db: f32, resp: &Response) -> Option<f32> {
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
         return Some(0.0);
     }
     if resp.dragged() {
-        let fine = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-        let dy = resp.drag_delta().y / slot.height() * if fine { 0.1 } else { 1.0 };
-        let np = (pos - dy).clamp(0.0, 1.0);
+        // `drag_delta` accumulates from the drag start. Apply only this frame's movement because
+        // `db` is already the value committed by the preceding frame; otherwise a held fader
+        // keeps reapplying the old movement and fights Touch/Latch automation.
+        let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.command || i.modifiers.ctrl));
+        let dy = dy / slot.height() * if fine { 0.1 } else { 1.0 };
+        let np = (soundcraft_model::fader_db_to_pos(db) - dy).clamp(0.0, 1.0);
         return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
     }
     None
@@ -979,7 +1004,7 @@ pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) 
 mod tests {
     use super::{clip_gain_from_pos, clip_gain_to_pos};
     use egui::accesskit::Role;
-    use egui::{Event, Modifiers, PointerButton, Pos2};
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -1179,6 +1204,33 @@ mod tests {
         for db in [-144.0, -90.0, -36.0, -12.5, 0.0, 6.0, 36.0] {
             assert!((clip_gain_from_pos(clip_gain_to_pos(db)) - db).abs() < 0.01, "{db}");
         }
+    }
+
+    /// A fader receives its updated value every frame. Its drag is therefore incremental: after
+    /// a pointer move, holding still must not apply that same movement again.
+    #[test]
+    fn holding_a_fader_still_does_not_reapply_the_drag_delta() {
+        let r = Rect::from_min_size(Pos2::new(20.0, 20.0), vec2(40.0, 240.0));
+        let mut h = Harness::new_ui_state(
+            move |ui, db: &mut f32| {
+                if let Some(next) = super::fader(ui, r, *db, egui::Id::unique("held fader"), "Level") {
+                    *db = next;
+                }
+            },
+            0.0,
+        );
+        h.run();
+        let at = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Level").rect().center();
+        h.event(Event::PointerMoved(at));
+        h.run();
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        h.event(Event::PointerMoved(at + vec2(0.0, -20.0)));
+        h.run();
+        let after_move = *h.state();
+        assert!(after_move > 0.0, "the pointer movement changes the fader before it is held still");
+        h.run_steps(3);
+        assert_eq!(*h.state(), after_move, "a stationary held fader keeps its last value");
     }
 }
 

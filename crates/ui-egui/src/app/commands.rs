@@ -3,6 +3,12 @@ use soundcraft_engine::cmd::{send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 impl SoundApp {
+    fn refresh_trim_after_command(&mut self, id: &str) {
+        if !self.volume_trim.is_empty() && matches!(id, "mix.automation_mode" | "edit.undo" | "edit.redo" | "track.delete") {
+            self.reset_trim_pass();
+        }
+    }
+
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard.
     fn announce_clip_move(&mut self, v: &Value) {
@@ -187,6 +193,7 @@ impl SoundApp {
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.hand_off_audition(id, &mut v);
+                self.refresh_trim_after_command(id);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
@@ -199,6 +206,16 @@ impl SoundApp {
                     && v[result] == true
                 {
                     self.queue_restored_send_pre_fader(&before);
+                    // A grouped move can change the displayed Read value of a member
+                    // without changing its stored volume. Release the whole move's holds
+                    // when history changes any participant, not unrelated manual edits.
+                    let after = self.engine.session();
+                    self.stopped_volume_overrides.retain(|_, members| {
+                        members.iter().all(|&track| match (before.track(track), after.track(track)) {
+                            (Some(old), Some(new)) => old.mixer.volume_db == new.mixer.volume_db,
+                            _ => false,
+                        })
+                    });
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {

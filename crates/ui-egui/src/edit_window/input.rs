@@ -277,7 +277,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     let (track, lane, s, origin, at_origin, auto_view) = (inp.track, inp.lane, inp.s, inp.origin, inp.at_origin, &inp.auto_view);
     let (point_hit, curve_handle, hit) = (&hits.point_hit, hits.curve_handle, &hits.hit);
     let (mods, p, at, eff, fade_corner) = (*mods, *p, *at, *eff, *fade_corner);
+    // Pencil presses over existing breakpoints begin a stroke rather than
+    // dragging the old point. Command still temporarily grabs breakpoints.
+    let eff = if inp.tool == Tool::Pencil && auto_view.is_some() && !mods.command { Tool::Pencil } else { eff };
     if resp.drag_started()
+        && (eff != Tool::Pencil || mods.command)
         && let Some((param, at)) = &point_hit
     {
         app.gesture = Some(Gesture::Breakpoint { track: track.id, param: param.clone(), at: *at });
@@ -327,7 +331,13 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
             Tool::Pencil if auto_view.is_none() && track.kind.is_midi() => {
                 hit.is_none().then_some(Gesture::MidiClip { track: track.id, from: at_origin, to: at_origin })
             }
-            Tool::Pencil => Some(Gesture::Pencil { track: track.id, points: Vec::new() }),
+            Tool::Pencil => auto_view.as_ref().map(|param| Gesture::Pencil {
+                track: track.id,
+                points: vec![(
+                    at_origin.clamp(0, soundcraft_time::MAX_POSITION - 1),
+                    super::automation::auto_value(lane, super::automation::lane_range(track, param), origin.y),
+                )],
+            }),
             Tool::Zoom => Some(Gesture::ZoomBox { start: origin.x }),
         };
     }

@@ -8,7 +8,7 @@ use crate::widgets::{
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 mod drop_notice;
 mod insert_drag;
@@ -1024,6 +1024,54 @@ pub(crate) fn has_input_selector(kind: TrackKind) -> bool {
     kind != TrackKind::Master
 }
 
+/// Both Edit and Mix use this menu so a mode change cannot leave an invisible trim enabled.
+pub(crate) fn automation_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+    use soundcraft_model::AutomationMode as Mode;
+    let id = track.id;
+    let mode = track.mixer.automation_mode;
+    let trimming = app.volume_trim_active(track);
+    let locked = app.trim_locked(id);
+    for m in Mode::ALL {
+        if m == Mode::Trim {
+            continue;
+        }
+        if ui.add_enabled_ui(!locked, |ui| ui.selectable_label(m == mode, crate::localization::text(m.label()))).inner.clicked() {
+            let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
+        }
+    }
+    if crate::app::supports_trim(track) {
+        ui.separator();
+        let toggle = ui.add_enabled_ui(!locked, |ui| ui.selectable_label(trimming, crate::localization::text("Trim"))).inner;
+        if toggle.on_hover_text(crate::localization::text("Adjust volume relative to its automation")).clicked() {
+            app.set_volume_trim(id, !trimming);
+        }
+    }
+}
+
+pub(crate) fn trim_outline(app: &SoundApp, ui: &Ui, rect: Rect, track: &Track) {
+    if !app.trim_lit(track) {
+        return;
+    }
+    if app.trim_writing(track.id) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        if ui.input(|i| i.time.rem_euclid(0.8) >= 0.4) {
+            return;
+        }
+    }
+    ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.5, Tokens::DARK.meter_yellow), egui::StrokeKind::Inside);
+}
+
+pub(crate) fn trim_label(mode: soundcraft_model::AutomationMode, compact: bool) -> String {
+    use soundcraft_model::AutomationMode as Mode;
+    let name = match mode {
+        Mode::Touch if compact => "T",
+        Mode::Latch if compact => "L",
+        Mode::TouchLatch => "T/L",
+        _ => crate::localization::text(mode.label()),
+    };
+    crate::localized_format!("Trim {}", name)
+}
+
 /// Input (except on master faders), output and automation mode selectors.
 fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
@@ -1081,8 +1129,13 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         } else {
             t.auto_write
         };
-        let full_label = crate::localized_format!("auto {}", crate::localization::text(mode.label()));
-        let label = if mode == soundcraft_model::AutomationMode::TouchLatch {
+        let trim = app.volume_trim_active(track);
+        let full_label = if trim { trim_label(mode, false) } else { crate::localized_format!("auto {}", crate::localization::text(mode.label())) };
+        let compact;
+        let label: &str = if trim {
+            compact = trim_label(mode, narrow);
+            &compact
+        } else if mode == soundcraft_model::AutomationMode::TouchLatch {
             if narrow { "t/l" } else { crate::localization::text(mode.label()) }
         } else if narrow {
             crate::localization::text(mode.label())
@@ -1097,12 +1150,9 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             col,
             SelectorLabels { name: &crate::localized_format!("Automation mode for {}", track.name), value: &full_label, tooltip: &full_label },
         );
+        trim_outline(app, ui, resp.rect, track);
         egui::Popup::menu(&resp).show(|ui| {
-            for m in soundcraft_model::AutomationMode::ALL {
-                if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
-                    let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
-                }
-            }
+            automation_menu(app, ui, track);
         });
         y = sec.max.y + 4.0;
     }
@@ -1256,9 +1306,17 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let fh = (r.max.y - cx.foot_h() - y).max(MIN_FADER_H);
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
-    if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
-        app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+    let display_db = mixer_display_volume_db(app, track, id);
+    let trimming = app.volume_trim_active(track);
+    let label = if trimming { crate::localized_format!("{} trim level", track.name) } else { format!("{} level", track.name) };
+    if let Some(db) = crate::widgets::volume_fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &label, app.trim_lit(track))
+        && (!trimming || ui.input(|i| i.pointer.primary_down()))
+    {
+        if ui.input(|i| i.pointer.primary_down()) {
+            move_track_fader(app, id, display_db, db);
+        } else {
+            commit_volume(app, id, db);
+        }
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
     let slot = fader_slot(fr);
@@ -1290,6 +1348,124 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     }
 }
 
+/// The level shown by a Mix fader. Playback reads the volume lane in every automation mode
+/// except Off and Write; mirror that evaluated value here without changing the stored fader.
+/// A fader that is actively writing keeps showing its manual position so Touch/Latch rides
+/// remain controllable.
+fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool) -> f32 {
+    if !overrides_automation
+        && track.mixer.automation_mode.reads()
+        && track.mixer.automation_mode != soundcraft_model::AutomationMode::Write
+        && let Some(lane) = track.lane(&AutoParam::Volume)
+        && !lane.points.is_empty()
+    {
+        return lane.value_at(position, track.mixer.volume_db);
+    }
+    track.mixer.volume_db
+}
+
+fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
+    matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id)
+}
+
+/// Latch keeps writing after mouse-up, so it must keep the fader on its manual value for the
+/// remainder of the pass. Before a Latch fader has been touched, it still follows playback.
+fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationMode, latched: bool) -> bool {
+    grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
+}
+
+/// Both Mix displays follow playback while running and the edit insertion while stopped.
+pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId) -> f32 {
+    if let Some(db) = app.trim_display_db(track) {
+        return db;
+    }
+    displayed_volume_db(
+        track,
+        app.position(),
+        fader_overrides_automation(fader_is_grabbed(app, id), track.mixer.automation_mode, app.touched.contains(&id))
+            || !app.is_playing() && app.stopped_volume_overrides.contains_key(&id),
+    )
+}
+
+pub(crate) fn trim_hint() -> &'static str {
+    crate::localization::text("Drag to adjust the volume offset. Numeric entry and resets are unavailable in Trim.")
+}
+
+fn trim_readout(ui: &mut Ui, r: Rect, db: f32) {
+    let text = egui::RichText::new(format!("Δ {}", db_text(db))).font(regular(9.0)).color(Tokens::current().counter_text);
+    ui.put(r, egui::Label::new(text)).on_hover_text(trim_hint());
+}
+
+/// Sample the displayed level before grabbing the fader switches it to its stored value.
+pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) -> f32 {
+    let trimming = app.engine.session().track(id).is_some_and(|track| app.volume_trim_active(track));
+    commit_volume_inner(app, id, db, true);
+    app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    // The group may have reached the travel limit before the grabbed fader did.
+    // The momentary Edit fader must continue from the actual committed position.
+    if trimming { db } else { app.engine.session().track(id).map_or(db, |track| mixer_display_volume_db(app, track, id)) }
+}
+
+/// Mix, Output and Edit controls use the same group movement and undo key. While stopped,
+/// keep the manual levels on screen until the next playback lets Read take over again.
+pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
+    commit_volume_inner(app, id, db, false);
+}
+
+fn commit_volume_inner(app: &mut SoundApp, id: TrackId, db: f32, dragging: bool) {
+    if app.adjust_volume_trim(id, db) {
+        return;
+    }
+    let Some(track) = app.engine.session().track(id) else { return };
+    // A reset in playing Read edits the static level, not the repeating ride.
+    // Dragging still starts from the visible fader, but a discrete reset must
+    // never apply the same automation-to-unity delta again.
+    let stored_before = track.mixer.volume_db;
+    let static_reset = !dragging && app.is_playing() && track.mixer.automation_mode == soundcraft_model::AutomationMode::Read;
+    let from = if static_reset { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
+    if static_reset && from == db {
+        return;
+    }
+    let mut params = json!({"track": id.0, "db": db, "group_from_db": from});
+    if !app.is_playing() {
+        let session = app.engine.session();
+        let mut origins = serde_json::Map::new();
+        for group in &session.groups {
+            if group.active && group.mix && group.members.contains(&id) && group.attributes.iter().any(|a| a == "volume") {
+                for &member in &group.members {
+                    if member != id
+                        && let Some(track) = session.track(member)
+                        && !app.volume_trim_active(track)
+                    {
+                        origins.insert(member.0.to_string(), json!(mixer_display_volume_db(app, track, member)));
+                    }
+                }
+            }
+        }
+        params["group_member_from_db"] = json!(origins);
+    }
+    if let Ok(result) = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0))
+        && !app.is_playing()
+    {
+        let mut members = vec![id];
+        if let Some(group) = result["group_volumes"].as_array() {
+            members.extend(group.iter().filter_map(|v| v["track"].as_u64().map(TrackId)).filter(|&member| member != id));
+        }
+        // A no-op reset returns only the grabbed fader. Keep its existing move
+        // cohort so a repeated unity reset cannot detach it from its Undo history.
+        if members.len() == 1
+            && app.stopped_volume_overrides.contains_key(&id)
+            && app.engine.session().track(id).is_some_and(|track| track.mixer.volume_db == stored_before)
+        {
+            return;
+        }
+        let cohort: std::sync::Arc<[TrackId]> = members.into();
+        for &member in cohort.iter() {
+            app.stopped_volume_overrides.insert(member, cohort.clone());
+        }
+    }
+}
+
 /// Volume readout, kind label and name plate.
 fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let StripCtx { track, id, chain, column, x0, inner_w, r, selected, .. } = *cx;
@@ -1306,34 +1482,45 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         None
     };
     inset(ui.painter(), vr, t.counter_bg);
-    let (_, entered) = editable_readout(
-        ui,
-        vr,
-        ui.scope_id().with(("volume-value", id.0)),
-        Readout {
-            name: &crate::localized_format!("{} volume", track.name),
-            display: &db_text(track.mixer.volume_db),
-            edit_initial: &format!("{:.1}", track.mixer.volume_db),
-            parse: parse_db,
-            reset: 0.0,
-        },
-    );
-    if let Some(db) = entered {
-        let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+    let display_db = mixer_display_volume_db(app, track, id);
+    if app.volume_trim_active(track) {
+        trim_readout(ui, vr, display_db);
+    } else {
+        let display = db_text(display_db);
+        let edit_initial = format!("{display_db:.1}");
+        let (_, entered) = editable_readout(
+            ui,
+            vr,
+            ui.scope_id().with(("volume-value", id.0)),
+            Readout {
+                name: &crate::localized_format!("{} volume", track.name),
+                display: &display,
+                edit_initial: &edit_initial,
+                parse: parse_db,
+                reset: 0.0,
+            },
+        );
+        if let Some(db) = entered {
+            commit_volume(app, id, db);
+        }
     }
     // The folder button's focus ring reaches past the gap to the readout, so it goes on after the readout.
     if let Some(ring) = button_ring {
         ui.painter().add(ring);
     }
-    let kind = match track.kind {
-        TrackKind::Audio => "audio",
-        TrackKind::Aux => "aux",
-        TrackKind::Master => "master",
-        TrackKind::Midi => "midi",
-        TrackKind::Instrument => "inst",
-        TrackKind::Vca => "vca",
-        TrackKind::Folder => "folder",
-        TrackKind::Video => "video",
+    let kind = if app.volume_trim_active(track) {
+        "Trim"
+    } else {
+        match track.kind {
+            TrackKind::Audio => "audio",
+            TrackKind::Aux => "aux",
+            TrackKind::Master => "master",
+            TrackKind::Midi => "midi",
+            TrackKind::Instrument => "inst",
+            TrackKind::Vca => "vca",
+            TrackKind::Folder => "folder",
+            TrackKind::Video => "video",
+        }
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
     let nr = Rect::from_min_size(pos2(x0, bottom - 26.0), vec2(inner_w, 18.0));
@@ -1516,10 +1703,13 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip
 
 #[cfg(test)]
 mod tests {
-    use super::{Readout, dragged_send_db, editable_readout, parse_db, parse_pan};
+    use super::{
+        Readout, displayed_volume_db, dragged_send_db, editable_readout, fader_overrides_automation, mixer_display_volume_db, parse_db, parse_pan,
+    };
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
     use egui_kittest::kittest::Queryable;
-    use soundcraft_model::TrackKind;
+    use serde_json::json;
+    use soundcraft_model::{AutoParam, AutomationMode, ChannelFormat, Track, TrackId, TrackKind};
 
     fn eq(gain_db: f32, bypass: bool) -> soundcraft_model::Insert {
         let mut i = soundcraft_model::Insert::new("eq_1band");
@@ -1627,6 +1817,453 @@ mod tests {
         assert!(!super::has_input_selector(TrackKind::Master));
         assert!(super::has_input_selector(TrackKind::Audio));
         assert!(super::has_input_selector(TrackKind::Aux));
+    }
+
+    #[test]
+    fn read_automation_moves_the_displayed_fader_but_not_a_grabbed_one() {
+        let mut track = Track::new(TrackId(1), "Vocal", TrackKind::Audio, ChannelFormat::Mono, [0, 0, 0]);
+        track.mixer.volume_db = -3.0;
+        track.mixer.automation_mode = AutomationMode::Read;
+        let lane = track.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, -12.0);
+        lane.set_point(480, 0.0);
+
+        assert_eq!(displayed_volume_db(&track, 240, false), -6.0, "the cap follows the interpolated playback value");
+        assert_eq!(displayed_volume_db(&track, 240, true), -3.0, "a grabbed fader keeps its manual position");
+
+        track.mixer.automation_mode = AutomationMode::Write;
+        assert_eq!(displayed_volume_db(&track, 240, false), -3.0, "Write displays the value being written");
+
+        track.mixer.automation_mode = AutomationMode::Latch;
+        assert_eq!(
+            displayed_volume_db(&track, 240, fader_overrides_automation(false, track.mixer.automation_mode, false)),
+            -6.0,
+            "an untouched Latch fader follows playback"
+        );
+        assert_eq!(
+            displayed_volume_db(&track, 240, fader_overrides_automation(false, track.mixer.automation_mode, true)),
+            -3.0,
+            "an active Latch pass keeps its manual level after release"
+        );
+        assert!(!fader_overrides_automation(false, AutomationMode::Touch, true), "Touch returns to automation after release");
+    }
+
+    #[test]
+    fn stopped_mixer_displays_follow_the_edit_insertion() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+        let track = app.engine.session_mut().track_mut(id).unwrap();
+        track.mixer.automation_mode = AutomationMode::Read;
+        let lane = track.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, -12.0);
+        lane.set_point(480, 0.0);
+
+        // Selecting moves the stopped edit insertion but deliberately leaves the playhead alone.
+        app.run("edit.select", json!({"tracks": [id.0], "start": 240, "end": 240})).unwrap();
+        assert_eq!(app.engine.transport.position, 0, "the test did not locate the transport");
+        assert_eq!(app.position(), 240);
+
+        let track = app.engine.session().track(id).unwrap();
+        let display_db = mixer_display_volume_db(&app, track, id);
+        assert_eq!(display_db, -6.0, "the fader and readout share the stopped-insertion display value");
+        assert_eq!(format!("{display_db:.1}"), "-6.0", "numeric editing starts from the value shown in the readout");
+    }
+
+    #[test]
+    fn trim_drag_preserves_the_static_level_and_volume_ride() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+        let track = app.engine.session_mut().track_mut(id).unwrap();
+        track.mixer.volume_db = -3.0;
+        track.mixer.automation_mode = AutomationMode::Touch;
+        track.lane_mut(&AutoParam::Volume).set_point(0, -9.0);
+        app.set_volume_trim(id, true);
+        app.engine.transport.playing = true;
+        super::move_track_fader(&mut app, id, 0.0, 2.0);
+        let track = app.engine.session().track(id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, id), 2.0);
+        assert_eq!(track.mixer.volume_db, -3.0);
+        assert_eq!(track.lane(&AutoParam::Volume).unwrap().value_at(0, 0.0), -9.0);
+        assert!(!app.stopped_volume_overrides.contains_key(&id));
+    }
+
+    #[test]
+    fn stopped_manual_volume_remains_visible_until_read_automation_plays() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+        let track = app.engine.session_mut().track_mut(id).unwrap();
+        track.mixer.volume_db = -3.0;
+        track.mixer.automation_mode = AutomationMode::Read;
+        let lane = track.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, -12.0);
+        lane.set_point(480, 0.0);
+        app.run("edit.select", json!({"tracks": [id.0], "start": 240, "end": 240})).unwrap();
+
+        let track = app.engine.session().track(id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, id), -6.0);
+        assert_eq!(track.mixer.volume_db, -3.0);
+
+        super::commit_volume(&mut app, id, -9.0);
+        assert!(app.stopped_volume_overrides.contains_key(&id));
+        let track = app.engine.session().track(id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, id), -9.0, "the typed static value remains visible while stopped");
+        assert_eq!(track.mixer.volume_db, -9.0);
+
+        app.engine.transport_requests.push(crate::TransportRequest::PlayFrom(240));
+        app.handle_transport(0.0);
+        assert!(app.is_playing());
+        assert_eq!(app.position(), 240);
+        assert!(app.stopped_volume_overrides.is_empty());
+        let track = app.engine.session().track(id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, id), -6.0, "Read automation takes over when playback begins");
+        assert_eq!(track.mixer.volume_db, -9.0, "playback must not overwrite the stored manual level");
+    }
+
+    #[test]
+    fn replacing_session_discards_stopped_fader_override() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Old"));
+        super::commit_volume(&mut app, id, -9.0);
+        assert!(app.stopped_volume_overrides.contains_key(&id));
+
+        // A failed open must leave the current session and its stopped level alone.
+        assert!(app.run("session.open", json!({"path": ""})).is_err());
+        assert!(app.stopped_volume_overrides.contains_key(&id));
+
+        app.run("session.new", json!({})).unwrap();
+        let new_id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("New"));
+        assert_eq!(id, new_id, "exercise a track ID reused by the new session");
+        let track = app.engine.session_mut().track_mut(new_id).unwrap();
+        track.mixer.automation_mode = AutomationMode::Read;
+        track.lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+        let track = app.engine.session().track(new_id).unwrap();
+        assert_eq!(mixer_display_volume_db(&app, track, new_id), -12.0, "new session displays its automation");
+    }
+
+    #[test]
+    fn grouped_drag_follows_only_the_move_from_the_visible_read_level() {
+        for playing in [false, true] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+            let session = app.engine.session_mut();
+            let lead = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+            let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+            session.track_mut(other).unwrap().mixer.volume_db = -3.0;
+            let track = session.track_mut(lead).unwrap();
+            track.mixer.volume_db = -3.0;
+            track.mixer.automation_mode = AutomationMode::Read;
+            track.lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+            app.run("track.group", json!({"tracks": [lead.0, other.0]})).unwrap();
+            app.engine.transport.playing = playing;
+            let levels = |app: &crate::SoundApp| [lead, other].map(|id| app.engine.session().track(id).unwrap().mixer.volume_db);
+            super::move_track_fader(&mut app, lead, -12.0, -11.5);
+            assert_eq!(levels(&app), [-11.5, -2.5]);
+            super::move_track_fader(&mut app, lead, -11.5, -11.0);
+            assert_eq!(levels(&app), [-11.0, -2.0]);
+            app.engine.undo();
+            assert_eq!(levels(&app), [-3.0, -3.0]);
+        }
+    }
+
+    #[test]
+    fn stopped_grouped_read_faders_keep_the_visible_balance_through_unity() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let session = app.engine.session_mut();
+        let lead = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+        let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+        for (id, db) in [(lead, -3.0), (other, -9.0)] {
+            let track = session.track_mut(id).unwrap();
+            track.mixer.volume_db = 0.0;
+            track.mixer.automation_mode = AutomationMode::Read;
+            track.lane_mut(&AutoParam::Volume).set_point(0, db);
+        }
+        app.run("track.group", json!({"tracks": [lead.0, other.0]})).unwrap();
+        let levels = |app: &crate::SoundApp| [lead, other].map(|id| mixer_display_volume_db(app, app.engine.session().track(id).unwrap(), id));
+        assert_eq!(levels(&app), [-3.0, -9.0]);
+        super::move_track_fader(&mut app, lead, -3.0, 0.0);
+        assert_eq!(levels(&app), [0.0, -6.0]);
+        app.gesture = None;
+        assert_eq!(levels(&app), [0.0, -6.0], "both stopped faders retain their moved values after release");
+        super::move_track_fader(&mut app, lead, 0.0, 3.0);
+        assert_eq!(levels(&app), [3.0, -3.0]);
+        // Grab the quieter member and overshoot. The temporary fader uses the returned
+        // actual position rather than its requested value for the next pointer delta.
+        app.gesture = None;
+        let actual = super::move_track_fader(&mut app, other, -3.0, 12.0);
+        assert_eq!(actual, 6.0);
+        assert_eq!(levels(&app), [12.0, 6.0]);
+        super::move_track_fader(&mut app, other, actual, 4.0);
+        assert_eq!(levels(&app), [10.0, 4.0]);
+        app.gesture = None;
+        app.engine.transport_requests.push(crate::TransportRequest::PlayFrom(0));
+        app.handle_transport(0.0);
+        assert!(app.is_playing());
+        assert_eq!(levels(&app), [-3.0, -9.0], "the original automation is intact and takes over on playback");
+    }
+
+    #[test]
+    fn repeated_reset_of_a_playing_read_track_moves_the_group_once() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let session = app.engine.session_mut();
+        let lead = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+        let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+        session.track_mut(other).unwrap().mixer.volume_db = -3.0;
+        let track = session.track_mut(lead).unwrap();
+        track.mixer.volume_db = -3.0;
+        track.mixer.automation_mode = AutomationMode::Read;
+        track.lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+        app.run("track.group", json!({"tracks": [lead.0, other.0]})).unwrap();
+        app.engine.transport.playing = true;
+        let levels = |app: &crate::SoundApp| [lead, other].map(|id| app.engine.session().track(id).unwrap().mixer.volume_db);
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(levels(&app), [0.0, 0.0], "the first reset moves the group by the static move");
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(levels(&app), [0.0, 0.0], "the next reset must not move the group again");
+        // A real drag from the ride to the current stored value still moves the group.
+        super::move_track_fader(&mut app, lead, -12.0, -10.0);
+        assert_eq!(levels(&app), [-10.0, 2.0]);
+        app.gesture = None;
+        super::move_track_fader(&mut app, lead, -12.0, -10.0);
+        assert_eq!(levels(&app), [-10.0, 4.0], "a genuine drag is not treated as a repeated reset");
+    }
+
+    #[test]
+    fn undo_and_redo_release_only_changed_stopped_volume_holds() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let session = app.engine.session_mut();
+        let ids = ["Lead", "Other", "Unrelated"].map(|name| session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name)));
+        for (id, db) in ids.into_iter().zip([-12.0, -6.0, -20.0]) {
+            let track = session.track_mut(id).unwrap();
+            track.mixer.volume_db = -3.0;
+            track.mixer.automation_mode = AutomationMode::Read;
+            track.lane_mut(&AutoParam::Volume).set_point(0, db);
+        }
+        let [lead, other, unrelated] = ids;
+        app.run("track.group", json!({"tracks": [lead.0, other.0]})).unwrap();
+        let shown = |app: &crate::SoundApp| ids.map(|id| mixer_display_volume_db(app, app.engine.session().track(id).unwrap(), id));
+        super::commit_volume(&mut app, unrelated, -18.0);
+        super::commit_volume(&mut app, lead, -10.0);
+        assert_eq!(shown(&app), [-10.0, -4.0, -18.0]);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(shown(&app), [-12.0, -6.0, -18.0]);
+        assert!(!app.stopped_volume_overrides.contains_key(&lead));
+        assert!(!app.stopped_volume_overrides.contains_key(&other));
+        assert!(app.stopped_volume_overrides.contains_key(&unrelated));
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(shown(&app), [-12.0, -6.0, -18.0]);
+        assert_eq!(app.engine.session().track(lead).unwrap().mixer.volume_db, -10.0, "Redo restores the stored level, not an old display hold");
+    }
+
+    #[test]
+    fn undo_group_reset_releases_read_hold_even_when_lead_static_volume_was_already_unity() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let session = app.engine.session_mut();
+        let ids = ["Lead", "Other", "Unrelated"].map(|name| session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name)));
+        for ((id, stored), ride) in ids.into_iter().zip([0.0, -3.0, -3.0]).zip([-12.0, -6.0, -20.0]) {
+            let track = session.track_mut(id).unwrap();
+            track.mixer.volume_db = stored;
+            track.mixer.automation_mode = AutomationMode::Read;
+            track.lane_mut(&AutoParam::Volume).set_point(0, ride);
+        }
+        let [lead, other, unrelated] = ids;
+        app.run("track.group", json!({"tracks": [lead.0, other.0]})).unwrap();
+        let shown = |app: &crate::SoundApp| ids.map(|id| mixer_display_volume_db(app, app.engine.session().track(id).unwrap(), id));
+        let stored = |app: &crate::SoundApp| ids.map(|id| app.engine.session().track(id).unwrap().mixer.volume_db);
+        super::commit_volume(&mut app, unrelated, -18.0);
+        assert_eq!(shown(&app), [-12.0, -6.0, -18.0]);
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(shown(&app), [0.0, 6.0, -18.0]);
+        assert_eq!(stored(&app), [0.0, 6.0, -18.0]);
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(shown(&app), [0.0, 6.0, -18.0], "a repeated unity reset is a no-op");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(stored(&app), [0.0, -3.0, -18.0]);
+        assert_eq!(shown(&app), [-12.0, -6.0, -18.0], "both Read holds release, including the unchanged static lead");
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(stored(&app), [0.0, 6.0, -18.0]);
+        assert_eq!(shown(&app), [-12.0, -6.0, -18.0], "Redo restores stored levels without stale holds");
+    }
+
+    #[test]
+    fn pointer_grouped_mix_faders_keep_balance_at_unity_and_reverse_at_limits() {
+        use egui_kittest::{Harness, kittest::NodeT};
+
+        for read in [false, true] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+            let session = app.engine.session_mut();
+            let ids = ["Lead", "Other", "Quiet"].map(|name| session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name)));
+            for (id, db) in ids.into_iter().zip([-3.0, -9.0, -15.0]) {
+                let tr = session.track_mut(id).unwrap();
+                tr.mixer.volume_db = if read { 0.0 } else { db };
+                tr.mixer.automation_mode = if read { AutomationMode::Read } else { AutomationMode::Off };
+                if read {
+                    tr.lane_mut(&AutoParam::Volume).set_point(0, db);
+                }
+            }
+            app.run("track.group", json!({"tracks": ids.map(|id| id.0)})).unwrap();
+            app.ui.window = crate::MainWindow::Mix;
+            let mut h = Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .with_size(vec2(1100.0, 800.0))
+                .with_step_dt(1.0 / 60.0)
+                .build_ui_state(
+                    |ui, app: &mut crate::SoundApp| {
+                        let ctx = ui.ctx().clone();
+                        app.logic(&ctx);
+                        app.ui(ui);
+                    },
+                    app,
+                );
+            h.run_steps(4);
+            let levels = |h: &Harness<'_, crate::SoundApp>| {
+                ["Lead level", "Other level", "Quiet level"].map(|name| h.get_by_label(name).accesskit_node().numeric_value().unwrap() as f32)
+            };
+            let balanced = |h: &Harness<'_, crate::SoundApp>| {
+                let db = levels(h);
+                assert!((db[0] - db[1] - 6.0).abs() < 0.05 && (db[0] - db[2] - 12.0).abs() < 0.05, "group lost balance: {db:?}");
+            };
+            balanced(&h);
+            let lead = h.get_by_label("Lead level").rect();
+            let slot = super::fader_slot(lead);
+            let from = slot.center();
+            let move_by = (soundcraft_model::fader_db_to_pos(3.0) - soundcraft_model::fader_db_to_pos(-3.0)) * slot.height();
+            h.event(Event::PointerMoved(from));
+            h.step();
+            h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+            h.step();
+            for fraction in [0.5, 1.0] {
+                h.event(Event::PointerMoved(from - vec2(0.0, move_by * fraction)));
+                h.run_steps(2);
+                balanced(&h);
+            }
+            let to = from - vec2(0.0, move_by);
+            h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+            h.run_steps(2);
+            balanced(&h);
+            assert!(levels(&h)[0] > 0.0, "actual drag did not cross unity");
+            // Grab the quietest fader and push beyond the upper stop, then reverse.
+            let slot = super::fader_slot(h.get_by_label("Quiet level").rect());
+            let from = slot.center();
+            h.event(Event::PointerMoved(from));
+            h.step();
+            h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+            h.step();
+            let upper = from - vec2(0.0, slot.height());
+            h.event(Event::PointerMoved(upper));
+            h.run_steps(2);
+            balanced(&h);
+            assert!((levels(&h)[0] - 12.0).abs() < 0.05);
+            let reverse = upper + vec2(0.0, 20.0);
+            h.event(Event::PointerMoved(reverse));
+            h.run_steps(2);
+            balanced(&h);
+            assert!(levels(&h)[0] < 12.0);
+            h.event(Event::PointerButton { pos: reverse, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+            h.run_steps(2);
+            balanced(&h);
+            // Each member can park the complete group at silence in one drag,
+            // then another gesture can reverse it without losing the original offsets.
+            for name in ["Lead level", "Other level", "Quiet level"] {
+                let slot = super::fader_slot(h.get_by_label(name).rect());
+                let from = slot.center();
+                let bottom = from + vec2(0.0, slot.height());
+                h.event(Event::PointerMoved(from));
+                h.step();
+                h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                h.step();
+                h.event(Event::PointerMoved(bottom));
+                h.run_steps(2);
+                h.event(Event::PointerButton { pos: bottom, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                h.run_steps(3);
+                assert_eq!(levels(&h), [-144.0; 3], "{name}: all faders must reach silence");
+                h.event(Event::PointerMoved(from));
+                h.step();
+                h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                h.step();
+                let raised = from - vec2(0.0, slot.height() * 0.35);
+                h.event(Event::PointerMoved(raised));
+                h.run_steps(2);
+                h.event(Event::PointerButton { pos: raised, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+                h.run_steps(3);
+                balanced(&h);
+            }
+            if read {
+                h.state_mut().engine.transport_requests.push(crate::TransportRequest::PlayFrom(0));
+                h.state_mut().handle_transport(0.0);
+                h.run_steps(3);
+                assert!(h.state().is_playing());
+                let from = h.get_by_label("Lead level").rect().center();
+                let mut previous = None;
+                for _ in 0..3 {
+                    h.event(Event::PointerMoved(from));
+                    h.event(Event::ModifiersChanged(Modifiers::ALT));
+                    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT });
+                    h.step();
+                    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::ALT });
+                    h.run_steps(3);
+                    let levels = ids.map(|id| h.state().engine.session().track(id).unwrap().mixer.volume_db);
+                    if let Some(previous) = previous {
+                        assert_eq!(levels, previous, "repeated option-reset moved the group");
+                    }
+                    previous = Some(levels);
+                    h.event(Event::ModifiersChanged(Modifiers::NONE));
+                    h.run_steps(30);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stopped_mix_fader_drag_holds_its_level_until_playback() {
+        use egui_kittest::{Harness, kittest::NodeT};
+
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+        let track = app.engine.session_mut().track_mut(id).unwrap();
+        track.mixer.automation_mode = AutomationMode::Read;
+        let lane = track.lane_mut(&AutoParam::Volume);
+        lane.set_point(0, -12.0);
+        lane.set_point(480, 0.0);
+        app.run("edit.select", json!({"tracks": [id.0], "start": 240, "end": 240})).unwrap();
+        app.ui.window = crate::MainWindow::Mix;
+
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(900.0, 700.0))
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(
+                |ui, app: &mut crate::SoundApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(4);
+        let fader = h.get_by_label("Vocal level").rect();
+        let from = fader.center();
+        let to = from - vec2(0.0, 40.0);
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(Event::PointerMoved(to));
+        h.step();
+        h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.step();
+
+        let held = h.state().engine.session().track(id).unwrap().mixer.volume_db;
+        assert!(held > -6.0, "the drag changed the level from the Read lane's stopped value");
+        assert!(h.state().stopped_volume_overrides.contains_key(&id), "releasing the Mix fader preserves the stopped manual level");
+        let stopped_display = h.get_by_label("Vocal level").accesskit_node().numeric_value().unwrap() as f32;
+        assert!((stopped_display - held).abs() < 0.01, "after release the fader still displays its manual level");
+
+        h.state_mut().engine.transport_requests.push(crate::TransportRequest::PlayFrom(240));
+        h.step();
+        assert!(h.state().is_playing());
+        assert!(h.state().stopped_volume_overrides.is_empty(), "normal playback clears the stopped manual hold");
+        let playback_display = h.get_by_label("Vocal level").accesskit_node().numeric_value().unwrap() as f32;
+        assert!(playback_display < held - 0.5, "Read automation retakes the fader display when playback starts");
+        assert_eq!(h.state().engine.session().track(id).unwrap().mixer.volume_db, held, "playback does not overwrite the manual level");
     }
 
     #[test]

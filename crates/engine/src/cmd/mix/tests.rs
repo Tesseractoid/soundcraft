@@ -349,6 +349,40 @@ fn volume_absolute_on_a_whole_group_keeps_offsets() {
     assert_eq!(volumes(&e), [-10.0, -12.0]);
 }
 
+#[test]
+fn linked_display_move_preserves_offsets_at_both_stops_and_on_reversal() {
+    let mut e = grouped_demo();
+    e.session_mut().track_mut(TrackId(3)).unwrap().mixer.volume_db = -3.0;
+    e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = -9.0;
+    // Move the loudest fader through unity, then drive the quieter one into the upper
+    // stop and the loudest into the lower stop. A reversal must keep the 6 dB balance.
+    for (track, from, requested, expected, clamped) in [
+        (3, -3.0, 0.0, [0.0, -6.0], false),
+        (3, 0.0, 3.0, [3.0, -3.0], false),
+        (6, -3.0, 12.0, [12.0, 6.0], true),
+        (6, 6.0, 4.0, [10.0, 4.0], false),
+        (3, 10.0, -144.0, [-144.0, -144.0], false),
+        (3, -144.0, -135.0, [-135.0, -141.0], false),
+    ] {
+        let r = e.execute("mix.volume", &json!({"track": track, "db": requested, "group_from_db": from})).unwrap();
+        assert_eq!(volumes(&e), expected);
+        assert_eq!(r["clamped"], clamped);
+    }
+}
+
+#[test]
+fn stopped_group_origins_keep_the_visible_balance_at_unity() {
+    let mut e = grouped_demo();
+    // Both manual levels are zero, but the stopped Read display is -3 and -9.
+    let r = e.execute("mix.volume", &json!({"track": 3, "db": 0.0, "group_from_db": -3.0, "group_member_from_db": {"6": -9.0}})).unwrap();
+    assert_eq!(volumes(&e), [0.0, -6.0]);
+    assert_eq!(r["group_volumes"], json!([{"track": 3, "db": 0.0}, {"track": 6, "db": -6.0}]));
+    e.execute("mix.volume", &json!({"track": 3, "db": 3.0, "group_from_db": 0.0})).unwrap();
+    assert_eq!(volumes(&e), [3.0, -3.0]);
+    e.undo();
+    assert_eq!(volumes(&e), [0.0, -6.0]);
+}
+
 /// The fader stops at +12 dB; the reply says what each track got, and when a value was held at a stop.
 #[test]
 fn volume_held_at_the_fader_stop_is_reported() {
@@ -2963,4 +2997,76 @@ fn live_toggles_can_leave_mix_groups_out() {
             assert_eq!(on(&e, f), [false, false, false], "{cmd}: refused before any track changed");
         }
     }
+}
+
+#[test]
+fn trim_points_offset_a_ride_and_coalescing_preserves_audio() {
+    let (mut e, t) = tone_session(&[(0, -10.0), (3500, -6.0), (8192, -8.0)]);
+    e.execute("track.view", &json!({"tracks":[t.0],"view":"plugin:255:trim"})).unwrap();
+    assert_eq!(soundcraft_model::parse_auto_param(&e.session().track(t).unwrap().view), Some(crate::cmd::trim_param()));
+    let before = rendered(e.session());
+    for (at, value) in [(0, 2.0), (4096, 2.0), (6144, -1.0), (8192, -1.0)] {
+        e.execute("automation.set_point", &json!({"track":t.0, "param":"volume_trim", "at":at, "value":value})).unwrap();
+    }
+    let trimmed = rendered(e.session());
+    assert!((rms_db(&before[..4096], &trimmed[..4096]) - 2.0).abs() < 0.02);
+    assert!((rms_db(&before[6144..], &trimmed[6144..]) + 1.0).abs() < 0.02);
+    let tr = e.session().track(t).unwrap();
+    assert_eq!(tr.lane(&AutoParam::Volume).unwrap().value_at(3500, 0.0), -6.0);
+    e.execute("track.coalesce_trim", &json!({"tracks":[t.0]})).unwrap();
+    let after = rendered(e.session());
+    assert!(e.session().track(t).unwrap().lane(&crate::cmd::trim_param()).is_none());
+    assert!(after.iter().zip(&trimmed).all(|(a, b)| (a - b).abs() < 1e-5));
+    e.undo();
+    e.execute("automation.clear", &json!({"track":t.0,"param":"volume_trim","start":0,"end":8193})).unwrap();
+    assert_eq!(before, rendered(e.session()));
+}
+
+#[test]
+fn grouped_floor_restores_balance_after_release_undo_and_redo() {
+    for lead in [3, 6] {
+        let mut e = grouped_demo();
+        e.session_mut().track_mut(TrackId(3)).unwrap().mixer.volume_db = -3.0;
+        e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = -9.0;
+        let from = e.session().track(TrackId(lead)).unwrap().mixer.volume_db;
+        e.execute("mix.volume", &json!({"track": lead, "db": -144.0, "group_from_db": from})).unwrap();
+        assert_eq!(volumes(&e), [-144.0, -144.0]);
+        assert!(e.undo());
+        assert_eq!(volumes(&e), [-3.0, -9.0]);
+        assert!(e.redo());
+        assert_eq!(volumes(&e), [-144.0, -144.0]);
+        e.execute("mix.volume", &json!({"track": lead, "db": -130.0, "group_from_db": -144.0})).unwrap();
+        assert_eq!(volumes(&e), if lead == 3 { [-130.0, -136.0] } else { [-124.0, -130.0] });
+        assert!(e.undo());
+        assert_eq!(volumes(&e), [-144.0, -144.0]);
+        e.execute("mix.volume", &json!({"track": lead, "db": -120.0, "group_from_db": -144.0})).unwrap();
+        assert_eq!(volumes(&e), if lead == 3 { [-120.0, -126.0] } else { [-114.0, -120.0] });
+        assert!(e.undo());
+        e.execute("mix.volume", &json!({"track": lead, "db": 0.0, "group_from_db": -144.0})).unwrap();
+        assert_eq!(volumes(&e), if lead == 3 { [0.0, -6.0] } else { [6.0, 0.0] });
+    }
+}
+
+#[test]
+fn pencil_stroke_replaces_old_points_in_one_undo_step() {
+    let mut e = grouped_demo();
+    let id = TrackId(3);
+    for (at, value) in [(0, -6.0), (100, -40.0), (200, -30.0), (300, -40.0), (400, -6.0)] {
+        e.execute("automation.set_point", &json!({"track": id.0, "at": at, "value": value})).unwrap();
+    }
+    let lane = |e: &Engine| e.session().track(id).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+    let initial = lane(&e);
+    e.execute("automation.set_point", &json!({"track": id.0, "points": [[90, -10.0], [250, -10.0], [310, -10.0]]})).unwrap();
+    let after = lane(&e);
+    assert_eq!(
+        after.points.iter().filter(|p| (90..=310).contains(&p.at)).map(|p| (p.at, p.value)).collect::<Vec<_>>(),
+        [(90, -10.0), (250, -10.0), (310, -10.0)]
+    );
+    for at in [0, 50, 89, 311, 350, 400] {
+        assert!((after.value_at(at, 0.0) - initial.value_at(at, 0.0)).abs() < 0.0001);
+    }
+    assert!(e.undo());
+    assert_eq!(lane(&e).points, initial.points);
+    assert!(e.redo());
+    assert_eq!(lane(&e).points, after.points);
 }
