@@ -56,7 +56,7 @@ use soundcraft_model::TrackId;
 use soundcraft_playback::record::Trouble;
 use soundcraft_playback::{OutputTrouble, Player};
 use soundcraft_time::{Range, Samples};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::Receiver;
 
 pub use control::ControlRequest;
@@ -597,8 +597,9 @@ pub struct SoundApp {
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
     /// Tracks whose static fader value should remain visible while stopped. Playback clears
-    /// these so Read automation takes control again.
-    pub(crate) stopped_volume_overrides: HashSet<TrackId>,
+    /// these so Read automation takes control again. Each hold records the actual
+    /// fader-move cohort, so Undo can release it even if its own stored level did not change.
+    pub(crate) stopped_volume_overrides: HashMap<TrackId, std::sync::Arc<[TrackId]>>,
     /// Tracks armed for relative rides, with the held offset in dB. The lane lives in the session.
     pub(crate) volume_trim: HashMap<TrackId, f32>,
     trim_dirty: bool,

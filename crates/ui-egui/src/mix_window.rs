@@ -1383,7 +1383,7 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
         track,
         app.position(),
         fader_overrides_automation(fader_is_grabbed(app, id), track.mixer.automation_mode, app.touched.contains(&id))
-            || !app.is_playing() && app.stopped_volume_overrides.contains(&id),
+            || !app.is_playing() && app.stopped_volume_overrides.contains_key(&id),
     )
 }
 
@@ -1420,6 +1420,7 @@ fn commit_volume_inner(app: &mut SoundApp, id: TrackId, db: f32, dragging: bool)
     // A reset in playing Read edits the static level, not the repeating ride.
     // Dragging still starts from the visible fader, but a discrete reset must
     // never apply the same automation-to-unity delta again.
+    let stored_before = track.mixer.volume_db;
     let static_reset = !dragging && app.is_playing() && track.mixer.automation_mode == soundcraft_model::AutomationMode::Read;
     let from = if static_reset { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
     if static_reset && from == db {
@@ -1446,9 +1447,21 @@ fn commit_volume_inner(app: &mut SoundApp, id: TrackId, db: f32, dragging: bool)
     if let Ok(result) = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0))
         && !app.is_playing()
     {
-        app.stopped_volume_overrides.insert(id);
-        if let Some(members) = result["group_volumes"].as_array() {
-            app.stopped_volume_overrides.extend(members.iter().filter_map(|v| v["track"].as_u64().map(TrackId)));
+        let mut members = vec![id];
+        if let Some(group) = result["group_volumes"].as_array() {
+            members.extend(group.iter().filter_map(|v| v["track"].as_u64().map(TrackId)).filter(|&member| member != id));
+        }
+        // A no-op reset returns only the grabbed fader. Keep its existing move
+        // cohort so a repeated unity reset cannot detach it from its Undo history.
+        if members.len() == 1
+            && app.stopped_volume_overrides.contains_key(&id)
+            && app.engine.session().track(id).is_some_and(|track| track.mixer.volume_db == stored_before)
+        {
+            return;
+        }
+        let cohort: std::sync::Arc<[TrackId]> = members.into();
+        for &member in cohort.iter() {
+            app.stopped_volume_overrides.insert(member, cohort.clone());
         }
     }
 }
@@ -1871,7 +1884,7 @@ mod tests {
         assert_eq!(mixer_display_volume_db(&app, track, id), 2.0);
         assert_eq!(track.mixer.volume_db, -3.0);
         assert_eq!(track.lane(&AutoParam::Volume).unwrap().value_at(0, 0.0), -9.0);
-        assert!(!app.stopped_volume_overrides.contains(&id));
+        assert!(!app.stopped_volume_overrides.contains_key(&id));
     }
 
     #[test]
@@ -1891,7 +1904,7 @@ mod tests {
         assert_eq!(track.mixer.volume_db, -3.0);
 
         super::commit_volume(&mut app, id, -9.0);
-        assert!(app.stopped_volume_overrides.contains(&id));
+        assert!(app.stopped_volume_overrides.contains_key(&id));
         let track = app.engine.session().track(id).unwrap();
         assert_eq!(mixer_display_volume_db(&app, track, id), -9.0, "the typed static value remains visible while stopped");
         assert_eq!(track.mixer.volume_db, -9.0);
@@ -1911,11 +1924,11 @@ mod tests {
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
         let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Old"));
         super::commit_volume(&mut app, id, -9.0);
-        assert!(app.stopped_volume_overrides.contains(&id));
+        assert!(app.stopped_volume_overrides.contains_key(&id));
 
         // A failed open must leave the current session and its stopped level alone.
         assert!(app.run("session.open", json!({"path": ""})).is_err());
-        assert!(app.stopped_volume_overrides.contains(&id));
+        assert!(app.stopped_volume_overrides.contains_key(&id));
 
         app.run("session.new", json!({})).unwrap();
         let new_id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("New"));
@@ -2032,12 +2045,42 @@ mod tests {
         assert_eq!(shown(&app), [-10.0, -4.0, -18.0]);
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(shown(&app), [-12.0, -6.0, -18.0]);
-        assert!(!app.stopped_volume_overrides.contains(&lead));
-        assert!(!app.stopped_volume_overrides.contains(&other));
-        assert!(app.stopped_volume_overrides.contains(&unrelated));
+        assert!(!app.stopped_volume_overrides.contains_key(&lead));
+        assert!(!app.stopped_volume_overrides.contains_key(&other));
+        assert!(app.stopped_volume_overrides.contains_key(&unrelated));
         app.run("edit.redo", json!({})).unwrap();
         assert_eq!(shown(&app), [-12.0, -6.0, -18.0]);
         assert_eq!(app.engine.session().track(lead).unwrap().mixer.volume_db, -10.0, "Redo restores the stored level, not an old display hold");
+    }
+
+    #[test]
+    fn undo_group_reset_releases_read_hold_even_when_lead_static_volume_was_already_unity() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let session = app.engine.session_mut();
+        let ids = ["Lead", "Other", "Unrelated"].map(|name| session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name)));
+        for ((id, stored), ride) in ids.into_iter().zip([0.0, -3.0, -3.0]).zip([-12.0, -6.0, -20.0]) {
+            let track = session.track_mut(id).unwrap();
+            track.mixer.volume_db = stored;
+            track.mixer.automation_mode = AutomationMode::Read;
+            track.lane_mut(&AutoParam::Volume).set_point(0, ride);
+        }
+        let [lead, other, unrelated] = ids;
+        app.run("track.group", json!({"tracks": [lead.0, other.0]})).unwrap();
+        let shown = |app: &crate::SoundApp| ids.map(|id| mixer_display_volume_db(app, app.engine.session().track(id).unwrap(), id));
+        let stored = |app: &crate::SoundApp| ids.map(|id| app.engine.session().track(id).unwrap().mixer.volume_db);
+        super::commit_volume(&mut app, unrelated, -18.0);
+        assert_eq!(shown(&app), [-12.0, -6.0, -18.0]);
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(shown(&app), [0.0, 6.0, -18.0]);
+        assert_eq!(stored(&app), [0.0, 6.0, -18.0]);
+        super::commit_volume(&mut app, lead, 0.0);
+        assert_eq!(shown(&app), [0.0, 6.0, -18.0], "a repeated unity reset is a no-op");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(stored(&app), [0.0, -3.0, -18.0]);
+        assert_eq!(shown(&app), [-12.0, -6.0, -18.0], "both Read holds release, including the unchanged static lead");
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(stored(&app), [0.0, 6.0, -18.0]);
+        assert_eq!(shown(&app), [-12.0, -6.0, -18.0], "Redo restores stored levels without stale holds");
     }
 
     #[test]
@@ -2210,7 +2253,7 @@ mod tests {
 
         let held = h.state().engine.session().track(id).unwrap().mixer.volume_db;
         assert!(held > -6.0, "the drag changed the level from the Read lane's stopped value");
-        assert!(h.state().stopped_volume_overrides.contains(&id), "releasing the Mix fader preserves the stopped manual level");
+        assert!(h.state().stopped_volume_overrides.contains_key(&id), "releasing the Mix fader preserves the stopped manual level");
         let stopped_display = h.get_by_label("Vocal level").accesskit_node().numeric_value().unwrap() as f32;
         assert!((stopped_display - held).abs() < 0.01, "after release the fader still displays its manual level");
 
