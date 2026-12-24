@@ -847,7 +847,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let pan = m.pan.first().filter(|_| has_pan).map_or("-".into(), |p| crate::widgets::pan_text(*p));
         // The readout is black in both themes, so it takes the dark palette's green.
         let ink = Tokens::DARK.counter_text;
-        // The two rows are buttons: a click opens a fader or pan sliders, an Alt-click resets.
+        // Hold the volume readout to drag its fader; click the pan readout for sliders. Alt-click resets.
         // The Mix window's strip has no stereo pan for a master, a VCA or a track on a multichannel output (it shows a surround panner), so the pan stays text.
         // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
         let pannable = has_pan && !crate::mix_window::surround_panned(app, track);
@@ -861,7 +861,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.scope_id().with(("vol", id.0)),
             &format!("{} volume", track.name),
             &vol_text,
-            "Volume: click for a fader, Alt-click for 0 dB",
+            "Volume: hold and drag to adjust, double-click, right-click or press Enter for numeric entry, Alt-click for 0 dB",
+            Sense::click_and_drag(),
         );
         let pan_resp = pannable.then(|| {
             readout_button(
@@ -871,6 +872,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
                 &format!("{} pan", track.name),
                 &pan,
                 "Pan: click for sliders, Alt-click to reset",
+                Sense::click(),
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
@@ -888,7 +890,16 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, value, bold(10.0), ink);
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, Color32::from_gray(35)));
-        readout_popup(&vol, !alt).show(|ui| volume_fader(app, ui, track));
+        temporary_volume_drag(app, &vol, track, !alt);
+        let entry = vol.secondary_clicked() || (vol.clicked() && !vol.clicked_by(egui::PointerButton::Primary));
+        // A double-click opens just the editor, rather than toggling it closed on the second click.
+        let double = vol.double_clicked_by(egui::PointerButton::Primary) && !alt;
+        let popup = if double {
+            readout_popup(&vol, false).open_memory(Some(egui::SetOpenCommand::Bool(true))).close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+        } else {
+            readout_popup(&vol, false).open_memory((entry && !alt).then_some(egui::SetOpenCommand::Toggle))
+        };
+        popup.show(|ui| volume_fader(app, ui, track));
         if let Some(resp) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
         }
@@ -959,8 +970,8 @@ fn a_route_name_that_fits_its_box_is_painted_whole() {
 
 /// A readout row of the I/O column as a button, named `name` (the track's, so two tracks showing the same value differ) and its value. It lights up under the pointer, with the keyboard focus or while its popup is open,
 /// and paints nothing otherwise, so an untouched column looks the same as before.
-fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: &str) -> egui::Response {
-    let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: &str, sense: Sense) -> egui::Response {
+    let resp = ui.interact(r, id, sense).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} {value}")));
     if resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
         ui.painter().rect_filled(r, 1.5, Color32::from_gray(38));
@@ -1088,4 +1099,114 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
             ui.painter().rect_filled(square(i, 1), 1.5, t.slot_empty);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct TemporaryFaderDrag {
+    start_db: f32,
+    db: f32,
+    pointer: egui::Pos2,
+    last_y: f32,
+    moved: bool,
+    frame: u64,
+}
+
+/// A press-and-hold fader: it catches the value now shown by automation, so a user can take over
+/// a ride without the cap jumping to a stale manual level. The solid overlay vanishes on release.
+fn temporary_volume_drag(app: &mut SoundApp, response: &egui::Response, track: &Track, enabled: bool) {
+    let state_id = response.id.with(("temporary_io_fader_drag", app.doc_epoch));
+    let frame = response.ctx.cumulative_frame_nr();
+    let previous = response.ctx.data(|d| d.get_temp::<TemporaryFaderDrag>(state_id));
+    if previous.is_some_and(|drag| frame.saturating_sub(drag.frame) > 1) {
+        response.ctx.data_mut(|d| d.remove::<TemporaryFaderDrag>(state_id));
+        if matches!(app.gesture, Some(crate::Gesture::Fader { track: id, .. }) if id == track.id) {
+            app.gesture = None;
+        }
+        return;
+    }
+    if previous.is_none() && !response.is_pointer_button_down_on() {
+        return;
+    }
+    // The pointer may already be somewhere else by the time this frame is drawn.
+    // Finish at the release event itself. Losing focus must never count as a move.
+    let (held, release, cancel, fine, pointer) = response.ctx.input(|i| {
+        // Order matters: pointer loss before release cancels the gesture. Loss or motion after a
+        // valid release belongs to a later event, not this drag.
+        let mut release = None;
+        let mut cancel = false;
+        let mut modifiers = i.modifiers;
+        for event in &i.events {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: at_release } => {
+                    release = Some(*pos);
+                    modifiers = *at_release;
+                    break;
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                    cancel = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let cancel = cancel || release.is_none() && !i.focused;
+        (i.pointer.primary_down(), release, cancel, modifiers.command || modifiers.ctrl, i.pointer.press_origin())
+    });
+    if !held || cancel || !enabled || release.is_some() {
+        response.ctx.data_mut(|d| d.remove::<TemporaryFaderDrag>(state_id));
+    }
+    if cancel || !enabled || (!held && release.is_none()) {
+        if previous.is_some() && matches!(app.gesture, Some(crate::Gesture::Fader { track: id, .. }) if id == track.id) {
+            app.gesture = None;
+        }
+        return;
+    }
+    let id = track.id;
+    let mut drag = match previous {
+        Some(drag) => drag,
+        None => {
+            let Some(pointer) = pointer.filter(|_| response.ctx.input(|i| i.pointer.primary_pressed())) else { return };
+            egui::Popup::close_id(&response.ctx, egui::Popup::default_response_id(response));
+            let start_db = crate::mix_window::mixer_display_volume_db(app, track, id);
+            TemporaryFaderDrag { start_db, db: start_db, pointer, last_y: pointer.y, moved: false, frame }
+        }
+    };
+    drag.frame = frame;
+    let start_db = drag.start_db;
+    let y = release.or_else(|| response.interact_pointer_pos()).map_or(drag.last_y, |p| p.y);
+    // Use the click tolerance even after a long press has become an egui drag. A slight
+    // vertical slip during an ordinary click must never change the level or start an undo step.
+    // Test the release's own position, not egui's final pointer after later queued events.
+    let click_dist = response.ctx.options(|o| o.input_options.max_click_dist);
+    drag.moved |= (y - drag.pointer.y).abs() > click_dist && (response.dragged_by(egui::PointerButton::Primary) || release.is_some());
+    if drag.moved {
+        let dy = (y - drag.last_y) * if fine { 0.1 } else { 1.0 };
+        if dy != 0.0 {
+            drag.db =
+                soundcraft_model::fader_pos_to_db((soundcraft_model::fader_db_to_pos(drag.db) - dy / 130.0).clamp(0.0, 1.0)).clamp(-144.0, 12.0);
+            drag.last_y = y;
+        }
+        if release.is_none() || dy != 0.0 {
+            crate::mix_window::move_track_fader(app, id, start_db, drag.db);
+            // Respect the actual level committed by the shared mixer command.
+            if let Some(committed) = app.engine.session().track(id) {
+                drag.db = committed.mixer.volume_db;
+            }
+        }
+    }
+    if release.is_some() {
+        return;
+    }
+    response.ctx.data_mut(|d| d.insert_temp(state_id, drag));
+    let db = drag.db;
+    let y = drag.pointer.y - 20.0 - 130.0 * (1.0 - soundcraft_model::fader_db_to_pos(start_db));
+    egui::Area::new(response.id.with("temporary_io_fader"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fixed_pos(pos2(drag.pointer.x - 28.0, y))
+        .show(&response.ctx, |ui| {
+            let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
+            ui.painter().rect_filled(slot, 2.0, Tokens::current().counter_bg);
+            crate::widgets::fader_display(ui, slot, db);
+        });
 }

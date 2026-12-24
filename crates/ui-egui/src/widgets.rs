@@ -519,9 +519,28 @@ pub fn fader_slot(r: Rect) -> Rect {
 /// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
-    let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
+    fader_display(ui, r, db);
+    let slot = fader_slot(r);
+    if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
+        return Some(0.0);
+    }
+    if resp.dragged() {
+        // `drag_delta` accumulates from the drag start. Apply only this frame's movement because
+        // `db` is already the value committed by the preceding frame; otherwise a held fader
+        // keeps reapplying the old movement and fights Touch/Latch automation.
+        let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.command || i.modifiers.ctrl));
+        let dy = dy / slot.height() * if fine { 0.1 } else { 1.0 };
+        let np = (soundcraft_model::fader_db_to_pos(db) - dy).clamp(0.0, 1.0);
+        return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
+    }
+    None
+}
+
+/// Paint a fader without accepting pointer input; the originating readout owns the press.
+pub(crate) fn fader_display(ui: &Ui, r: Rect, db: f32) {
+    let t = Tokens::current();
     let p = ui.painter();
     let slot = fader_slot(r);
     let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
@@ -552,19 +571,6 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
         p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(34), Stroke::NONE));
     }
-    if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
-        return Some(0.0);
-    }
-    if resp.dragged() {
-        // `drag_delta` accumulates from the drag start. Apply only this frame's movement because
-        // `db` is already the value committed by the preceding frame; otherwise a held fader
-        // keeps reapplying the old movement and fights Touch/Latch automation.
-        let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.command || i.modifiers.ctrl));
-        let dy = dy / slot.height() * if fine { 0.1 } else { 1.0 };
-        let np = (pos - dy).clamp(0.0, 1.0);
-        return Some(soundcraft_model::fader_pos_to_db(np).clamp(-144.0, 12.0));
-    }
-    None
 }
 
 pub fn db_text(db: f32) -> String {
